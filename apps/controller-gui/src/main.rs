@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -464,7 +464,7 @@ struct ControllerAppState {
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
     mesh_settings: Mutex<PersistedMeshSettings>,
-    warm_client_ep: Mutex<Option<ZeroTwoEndpoint>>,
+    warm_client_ep: Mutex<Option<(Instant, ZeroTwoEndpoint)>>,
     p2p_upgrade_task: Mutex<Option<JoinHandle<()>>>,
     live_stream_prefs: Mutex<LiveStreamPrefs>,
     media_inbox: Arc<Mutex<MediaFrameInbox>>,
@@ -1120,7 +1120,7 @@ impl ControllerAppState {
                 && !st.explicit_quit.load(Ordering::Acquire)
                 && st.current_virtual_mesh_config() == mesh_cfg
             {
-                *slot = Some(ep);
+                *slot = Some((Instant::now(), ep));
             } else {
                 drop(slot);
                 ep.shutdown_port_mapping_sync();
@@ -1129,22 +1129,30 @@ impl ControllerAppState {
         });
     }
 
-    fn take_or_create_client_endpoint(self: &Arc<Self>) -> Result<ZeroTwoEndpoint, String> {
+    fn create_fresh_client_endpoint(&self) -> Result<ZeroTwoEndpoint, String> {
         let wanted_cfg = self.current_virtual_mesh_config();
-        let prewarmed = self.warm_client_ep.lock().take();
-        self.spawn_client_endpoint_prewarmer();
-        if let Some(ep) = prewarmed {
-            if ep.virtual_mesh_config() == wanted_cfg {
-                return Ok(ep);
-            }
-            ep.shutdown_port_mapping_sync();
-            ep.quinn_endpoint().close(0u32.into(), b"mesh_cfg_changed");
-        }
         let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, identity)
             .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
         ep.set_virtual_mesh_config(wanted_cfg);
         Ok(ep)
+    }
+
+    fn take_or_create_client_endpoint(self: &Arc<Self>) -> Result<ZeroTwoEndpoint, String> {
+        const MAX_PREWARM_AGE: Duration = Duration::from_secs(12);
+        let wanted_cfg = self.current_virtual_mesh_config();
+        let prewarmed = self.warm_client_ep.lock().take();
+        self.spawn_client_endpoint_prewarmer();
+        if let Some((warmed_at, ep)) = prewarmed {
+            // Never reuse a prewarmed UDP socket that sat idle >12s, because home router / OpenWrt
+            // / CGNAT UDP mappings expire after ~20-30s of silence and cause Attempt 1 to fail!
+            if warmed_at.elapsed() < MAX_PREWARM_AGE && ep.virtual_mesh_config() == wanted_cfg {
+                return Ok(ep);
+            }
+            ep.shutdown_port_mapping_sync();
+            ep.quinn_endpoint().close(0u32.into(), b"stale_or_cfg_changed");
+        }
+        self.create_fresh_client_endpoint()
     }
 
     fn is_current_active_connection(&self, epoch: u64, conn_stable_id: usize) -> bool {
@@ -1329,7 +1337,7 @@ impl ControllerAppState {
     /// before the OS tears down the process.
     async fn shutdown_all_async(&self) {
         self.teardown_active();
-        if let Some(warm_ep) = self.warm_client_ep.lock().take() {
+        if let Some((_, warm_ep)) = self.warm_client_ep.lock().take() {
             warm_ep.shutdown_port_mapping_sync();
             warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
         }
@@ -1347,7 +1355,7 @@ impl ControllerAppState {
     /// removing `~/.zerotwo/hub.json` from disk so no stale port descriptor remains on exit.
     fn shutdown_all(&self) {
         self.teardown_active();
-        if let Some(warm_ep) = self.warm_client_ep.lock().take() {
+        if let Some((_, warm_ep)) = self.warm_client_ep.lock().take() {
             warm_ep.shutdown_port_mapping_sync();
             warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
         }
@@ -1516,7 +1524,7 @@ async fn set_virtual_mesh_settings(
     };
 
     if changed {
-        if let Some(old_ep) = state.warm_client_ep.lock().take() {
+        if let Some((_, old_ep)) = state.warm_client_ep.lock().take() {
             old_ep
                 .quinn_endpoint()
                 .close(0u32.into(), b"mesh_settings_updated");
@@ -2062,21 +2070,38 @@ async fn connect_session(
     state.teardown_active();
     let hub = state.ensure_ipc_hub().await?;
 
+    let apply_custom_broker = |ep: &ZeroTwoEndpoint| {
+        if let Some(custom_broker) = params
+            .mqtt_broker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut cfg = ep.virtual_mesh_config();
+            cfg.broker = custom_broker.to_string();
+            ep.set_virtual_mesh_config(cfg);
+        }
+    };
+    let is_fatal_non_retryable = |msg: &str| {
+        msg.contains("authentication rejected")
+            || msg.contains("100.126.x.y")
+            || msg.contains("Invalid")
+            || msg.contains("zero usable P2P")
+    };
+
     let ep = state.inner().take_or_create_client_endpoint()?;
-    if let Some(custom_broker) = params
-        .mqtt_broker
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut cfg = ep.virtual_mesh_config();
-        cfg.broker = custom_broker.to_string();
-        ep.set_virtual_mesh_config(cfg);
-    }
+    apply_custom_broker(&ep);
     let timeout = params
         .timeout_ms
         .map(|ms| Duration::from_millis(ms.clamp(800, 30_000)))
         .unwrap_or_else(|| Duration::from_secs(16));
+    let overall_deadline = tokio::time::Instant::now() + timeout;
+    let allow_wave2_retry = timeout >= Duration::from_secs(10);
+    let wave1_timeout = if allow_wave2_retry {
+        Duration::from_millis(7500)
+    } else {
+        timeout
+    };
     let session_pairing_token: String;
     let orig_route_desc: String;
 
@@ -2112,10 +2137,26 @@ async fn connect_session(
         // Present the authenticated desktop IMMEDIATELY without blocking Frame 0 on STUN / NAT
         // hole-punch timeouts, then hot-upgrade in the background if routed over a high-RTT (>45ms)
         // external Virtual Overlay (Tailscale DERP / ZeroTier Planet / EasyTier)!
-        let sess = ep
-            .connect_direct_immediate(addr, tok, fp, "ApusDesk-GUI", timeout)
+        let sess = match ep
+            .connect_direct_immediate(addr, tok, fp.clone(), "ApusDesk-GUI", wave1_timeout)
             .await
-            .map_err(|e| format!("{e:#}"))?;
+        {
+            Ok(s) => s,
+            Err(e1) => {
+                let msg1 = format!("{e1:#}");
+                let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !allow_wave2_retry || is_fatal_non_retryable(&msg1) || rem < Duration::from_secs(2) {
+                    return Err(msg1);
+                }
+                ep.shutdown_port_mapping_sync();
+                ep.quinn_endpoint().close(0u32.into(), b"wave1_retry");
+                let ep2 = state.inner().create_fresh_client_endpoint()?;
+                apply_custom_broker(&ep2);
+                ep2.connect_direct_immediate(addr, tok, fp, "ApusDesk-GUI", rem)
+                    .await
+                    .map_err(|e2| format!("{e2:#}"))?
+            }
+        };
         session_pairing_token = tok.to_string();
         orig_route_desc = raw_addr.to_string();
         sess
@@ -2131,10 +2172,30 @@ async fn connect_session(
         let broker_owned = ep.virtual_mesh_config().broker;
         let broker_opt =
             (params.rendezvous && ticket.rendezvous_room.is_some()).then_some(broker_owned.as_str());
-        let sess = ep
-            .connect_ticket_parallel(&ticket, broker_opt, true, "ApusDesk-GUI", timeout)
+        let sess = match ep
+            .connect_ticket_parallel(&ticket, broker_opt, true, "ApusDesk-GUI", wave1_timeout)
             .await
-            .map_err(|e| format!("{e:#}"))?;
+        {
+            Ok(s) => s,
+            Err(e1) => {
+                let msg1 = format!("{e1:#}");
+                let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !allow_wave2_retry || is_fatal_non_retryable(&msg1) || rem < Duration::from_secs(2) {
+                    return Err(msg1);
+                }
+                tracing::info!("Wave-1 P2P dial timed out ({msg1}); retrying immediately on fresh UDP port");
+                ep.shutdown_port_mapping_sync();
+                ep.quinn_endpoint().close(0u32.into(), b"wave1_retry");
+                let ep2 = state.inner().create_fresh_client_endpoint()?;
+                apply_custom_broker(&ep2);
+                let broker2 = ep2.virtual_mesh_config().broker;
+                let broker_opt2 =
+                    (params.rendezvous && ticket.rendezvous_room.is_some()).then_some(broker2.as_str());
+                ep2.connect_ticket_parallel(&ticket, broker_opt2, true, "ApusDesk-GUI", rem)
+                    .await
+                    .map_err(|e2| format!("{e2:#}"))?
+            }
+        };
         orig_route_desc = sess.remote_addr().to_string();
         sess
     };

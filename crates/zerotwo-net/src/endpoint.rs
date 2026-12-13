@@ -250,7 +250,7 @@ impl ZeroTwoEndpoint {
                     .probe_stun_servers_cached(
                         DEFAULT_PUBLIC_STUN_SERVERS,
                         Duration::from_millis(700),
-                        Duration::from_secs(15),
+                        Duration::from_secs(35),
                     )
                     .await
             }
@@ -1103,26 +1103,72 @@ impl ZeroTwoEndpoint {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut racers = FuturesUnordered::new();
 
-        // Branch 1: Direct candidates (LAN / External Overlay / IPv6 / UPnP / STUN) immediately!
-        let ep_direct = self.clone();
-        let ticket_direct = ticket.clone();
-        let name_direct = client_name.to_string();
-        racers.push(futures::future::Either::Left(async move {
-            ep_direct
-                .connect_ticket(&ticket_direct, &name_direct, timeout)
-                .await
-        }));
+        // Partition direct candidates into:
+        // 1) Immediate unpunched paths (`LAN`, `VirtualOverlay`, `PublicIpv6`, verified `UPnP/NAT-PMP/PCP`)
+        //    which are safe to dial at `t = 0ms` without any NAT hole-punching coordination.
+        // 2) Unmapped `StunReflexive` WAN addresses (e.g. `36.138.x.y:19020`), which MUST NOT be
+        //    prematurely blasted at `t = 0ms` before `DialOffer` wakes the host — otherwise
+        //    premature inbound UDP packets create an `UNREPLIED` conntrack entry on the remote
+        //    Linux/OpenWrt/carrier NAT that steals/poisons the 4-tuple on Attempt 1!
+        let mut immediate_cands = Vec::new();
+        let mut raw_stun_cands = Vec::new();
+        for c in &ticket.candidates {
+            if is_legacy_builtin_relay_ipv4(c.addr.ip()) {
+                continue;
+            }
+            if is_immediate_unpunched_candidate(c) {
+                immediate_cands.push(c.clone());
+            } else {
+                raw_stun_cands.push(c.clone());
+            }
+        }
 
-        // Branch 2: Serverless X25519 rendezvous signaling + simultaneous NAT hole-punching!
+        // Branch 1: Safe immediate direct candidates (`LAN` / `VirtualOverlay` / `PublicIpv6` / `UPnP`) at `t = 0ms`!
+        if !immediate_cands.is_empty() {
+            let ep_direct = self.clone();
+            let mut ticket_direct = ticket.clone();
+            ticket_direct.candidates = immediate_cands;
+            let name_direct = client_name.to_string();
+            racers.push(futures::future::Either::Left(async move {
+                ep_direct
+                    .connect_ticket(&ticket_direct, &name_direct, timeout)
+                    .await
+            }));
+        }
+
+        // Branch 2: Serverless X25519 rendezvous signaling + coordinated bidirectional NAT hole-punching
+        // (with automatic fallback to `raw_stun_cands` if the MQTT signaling broker itself is offline).
         let ep_rv = self.clone();
+        let ep_stun_fallback = self.clone();
         let ticket_rv = ticket.clone();
+        let mut ticket_stun_fallback = ticket.clone();
+        ticket_stun_fallback.candidates = raw_stun_cands;
         let name_rv = client_name.to_string();
-        racers.push(futures::future::Either::Right(rv_branch(
-            ep_rv,
-            ticket_rv,
-            name_rv,
-            deadline,
-        )));
+        let name_fallback = client_name.to_string();
+        racers.push(futures::future::Either::Right(async move {
+            match rv_branch(ep_rv, ticket_rv, name_rv, deadline).await {
+                Ok(sess) => Ok(sess),
+                Err(rv_err) => {
+                    let rv_msg = format!("{rv_err:#}");
+                    if rv_msg.contains("authentication rejected")
+                        || ticket_stun_fallback.candidates.is_empty()
+                    {
+                        return Err(rv_err);
+                    }
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem < Duration::from_millis(250) {
+                        return Err(rv_err);
+                    }
+                    match ep_stun_fallback
+                        .connect_ticket(&ticket_stun_fallback, &name_fallback, rem)
+                        .await
+                    {
+                        Ok(sess) => Ok(sess),
+                        Err(stun_err) => Err(anyhow!("{rv_msg}\n - {stun_err:#}")),
+                    }
+                }
+            }
+        }));
 
         let mut errors = Vec::new();
         while let Some(res) = racers.next().await {
@@ -1344,7 +1390,7 @@ impl ZeroTwoEndpoint {
             let ep = self.endpoint.clone();
             let client_id = self.identity.clone();
             let expected_fp = ticket.cert_fingerprint.clone();
-            let watch_window = timeout.min(Duration::from_millis(2400));
+            let watch_window = timeout.min(Duration::from_millis(3600));
             let overall_deadline = tokio::time::Instant::now() + timeout;
             let min_obs_ms = dial_started_ms.saturating_sub(3_000);
 
@@ -1673,4 +1719,24 @@ pub fn resolve_effective_ticket_broker(
     }
 
     clean_fallback
+}
+
+/// Returns `true` for candidates that can accept unsolicited inbound QUIC handshakes at `t = 0ms`
+/// without prior bidirectional UDP hole-punching (`LAN`, `VirtualOverlay`, `PublicIpv6`, and
+/// verified static `UPnP/NAT-PMP/PCP` router port mappings).
+fn is_immediate_unpunched_candidate(c: &CandidateAddr) -> bool {
+    match c.kind {
+        CandidateKind::Lan
+        | CandidateKind::VirtualOverlay { .. }
+        | CandidateKind::PublicIpv6 => true,
+        CandidateKind::StunReflexive {
+            symmetric_nat_hint: false,
+        } => matches!(
+            c.interface_name.as_deref(),
+            Some("pcp-v2" | "nat-pmp" | "upnp-igd2" | "upnp-igd1" | "upnp-ppp1")
+        ),
+        CandidateKind::StunReflexive {
+            symmetric_nat_hint: true,
+        } => false,
+    }
 }

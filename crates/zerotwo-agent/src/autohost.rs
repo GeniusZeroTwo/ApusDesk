@@ -18,9 +18,10 @@ use zerotwo_control::{
     spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, LanAdvertiseConfig, LanDiscoveryResponder,
-    MqttRendezvousTransport, NodeIdentity, PortMapStatus, VirtualMeshConfig, ZeroTwoEndpoint,
-    is_legacy_builtin_relay_ipv4, sanitize_mqtt_broker_endpoint, standby_public_mqtt_broker,
+    DEFAULT_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_STUN_SERVERS, LanAdvertiseConfig,
+    LanDiscoveryResponder, MqttRendezvousTransport, NodeIdentity, PortMapStatus, VirtualMeshConfig,
+    ZeroTwoEndpoint, is_legacy_builtin_relay_ipv4, sanitize_mqtt_broker_endpoint,
+    standby_public_mqtt_broker,
 };
 pub use zerotwo_net::{
     PersistedMeshSettings, legacy_zerotwo_mesh_settings_path, load_mesh_settings_from,
@@ -1096,7 +1097,7 @@ impl HostedAgentHandle {
                             );
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    _ = tokio::time::sleep(Duration::from_secs(25)) => {
                         let today = current_local_day_string();
                         let should_rotate = {
                             let pol = heal_policy.lock();
@@ -1114,6 +1115,7 @@ impl HostedAgentHandle {
                                 pol.last_rotated_unix_ms = now_unix_ms();
                                 let _ = save_credential_policy_in(&heal_cfg_dir, &pol);
                             }
+                            heal_ep.punch_socket().invalidate_stun_cache();
                             let fresh_gather = heal_ep
                                 .gather_candidates(heal_opts.enable_stun, None)
                                 .await
@@ -1138,6 +1140,38 @@ impl HostedAgentHandle {
                                 &d,
                                 heal_opts.write_info_beside_exe,
                             );
+                        } else if heal_opts.enable_stun {
+                            // Send a lightweight 20-byte RFC 5389 STUN keepalive every 25s (inside
+                            // Linux/OpenWrt/carrier NAT's 30s `nf_conntrack_udp_timeout`) so the
+                            // host's UDP 19020 NAT mapping and 35s `stun_cache` stay perpetually
+                            // warm (`0ms` rendezvous reply on Attempt 1 even after hours of idle!).
+                            let prev_stun_primary = heal_desc
+                                .lock()
+                                .candidates
+                                .iter()
+                                .find(|c| matches!(c.kind, CandidateKind::StunReflexive { .. }))
+                                .map(|c| c.addr);
+                            let fresh_stun = heal_ep
+                                .punch_socket()
+                                .probe_stun_servers(
+                                    DEFAULT_PUBLIC_STUN_SERVERS,
+                                    Duration::from_millis(650),
+                                )
+                                .await;
+                            if fresh_stun.primary_addr.is_some()
+                                && fresh_stun.primary_addr != prev_stun_primary
+                                && let Ok((fresh_cands, synced_stun)) =
+                                    heal_ep.gather_candidates(true, None).await
+                            {
+                                refresh_descriptor(
+                                    &heal_ep,
+                                    &heal_desc,
+                                    &heal_opts,
+                                    None,
+                                    fresh_cands,
+                                    synced_stun,
+                                );
+                            }
                         }
                     }
                 }

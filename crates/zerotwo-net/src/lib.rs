@@ -1464,4 +1464,231 @@ mod tests {
         server_ep.quinn_endpoint().close(0u32.into(), b"done");
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn parallel_ticket_dial_does_not_poison_conntrack_with_premature_stun_packets_on_attempt_1() {
+        use std::collections::HashSet;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use parking_lot::Mutex;
+        use tokio::sync::mpsc;
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, EncryptedRendezvousEnvelope, PermissionLevel,
+            RendezvousMessage, RpcRequest, RpcResponse, SystemInfo, read_frame, write_frame,
+        };
+
+        // Simulated Linux/OpenWrt `nf_conntrack` WAN NAT gateway in front of `server_ep`:
+        // - If an unsolicited inbound UDP packet arrives from `ctrl_addr` BEFORE `server_ep`
+        //   has sent an outbound punch packet (or received `DialOffer`), that 4-tuple is marked
+        //   POISONED (`UNREPLIED` collision) and permanently dropped on Attempt 1!
+        // - Once `DialOffer` triggers `server_ep`'s outbound response (`host_opened`), clean
+        //   bidirectional QUIC traffic flows between `ctrl_addr` and `server_addr`.
+        let server_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .expect("bind server");
+        let server_real_addr = server_ep.local_addr().unwrap();
+
+        let nat_wan_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let nat_wan_addr = nat_wan_sock.local_addr().unwrap();
+        let host_opened = Arc::new(AtomicBool::new(false));
+        let poisoned_clients: Arc<Mutex<HashSet<SocketAddr>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+
+        let nat_sock_rx = nat_wan_sock.clone();
+        let host_opened_rx = host_opened.clone();
+        let poisoned_rx = poisoned_clients.clone();
+        let nat_proxy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut active_client: Option<SocketAddr> = None;
+            while let Ok((n, src)) = nat_sock_rx.recv_from(&mut buf).await {
+                if src == server_real_addr {
+                    if let Some(c_addr) = active_client {
+                        let _ = nat_sock_rx.send_to(&buf[..n], c_addr).await;
+                    }
+                } else {
+                    if !host_opened_rx.load(Ordering::Acquire) {
+                        // Premature inbound UDP packet hit WAN NAT before host punched out!
+                        poisoned_rx.lock().insert(src);
+                        continue;
+                    }
+                    if poisoned_rx.lock().contains(&src) {
+                        // Conntrack 4-tuple was stolen/poisoned by premature Branch-1 packet!
+                        continue;
+                    }
+                    active_client = Some(src);
+                    let _ = nat_sock_rx.send_to(&buf[..n], server_real_addr).await;
+                }
+            }
+        });
+
+        // Custom signaling transport that delays `DialOffer` by 60ms (realistic WAN MQTT RTT),
+        // flips `host_opened = true` when the host publishes `DialAnswer`, and rewrites the
+        // host's advertised candidate in `DialAnswer` to `nat_wan_addr` (`StunReflexive`).
+        struct DelayedNatSignaling {
+            inner: InMemoryRendezvousBroker,
+            host_opened: Arc<AtomicBool>,
+        }
+
+        impl RendezvousTransport for DelayedNatSignaling {
+            fn subscribe<'a>(
+                &'a self,
+                topic: &'a str,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<mpsc::Receiver<Vec<u8>>>> + Send + 'a>>
+            {
+                self.inner.subscribe(topic)
+            }
+
+            fn publish<'a>(
+                &'a self,
+                topic: &'a str,
+                payload: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+                let inner = self.inner.clone();
+                let is_offer = topic.ends_with("/offer");
+                let is_answer = topic.contains("/answer/");
+                let opened = self.host_opened.clone();
+                let t = topic.to_string();
+                Box::pin(async move {
+                    if is_offer {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    } else if is_answer {
+                        opened.store(true, Ordering::Release);
+                    }
+                    inner.publish(&t, payload).await
+                })
+            }
+        }
+
+        let srv_ep_clone = server_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Some(inc) = srv_ep_clone.accept().await
+                && let Ok(conn) = inc.await
+                && let Ok((mut send, mut recv)) = conn.accept_bi().await
+            {
+                let req: RpcRequest = read_frame(&mut recv).await.unwrap();
+                if matches!(req, RpcRequest::Authenticate { .. }) {
+                    let resp = RpcResponse::AuthOk {
+                        system: SystemInfo {
+                            hostname: "first-try-win-host".into(),
+                            os: std::env::consts::OS.into(),
+                            arch: std::env::consts::ARCH.into(),
+                            monitors: vec![],
+                            virtual_ips: vec![],
+                            permission: PermissionLevel::FullAccess,
+                            kill_switch_tripped: false,
+                            kill_switch_reason: None,
+                            screen_recording_granted: true,
+                            accessibility_granted: true,
+                        },
+                    };
+                    let _ = write_frame(&mut send, &resp).await;
+                    let _ = send.finish();
+                }
+                let _ = conn.closed().await;
+            }
+        });
+
+        let signaling = Arc::new(DelayedNatSignaling {
+            inner: InMemoryRendezvousBroker::new(),
+            host_opened: host_opened.clone(),
+        });
+
+        // Custom responder returning `nat_wan_addr` as `StunReflexive` in `DialAnswer`
+        let offer_topic = crate::rendezvous::offer_topic(&server_ep.identity().rendezvous_room);
+        let mut offer_rx = signaling.subscribe(&offer_topic).await.unwrap();
+        let sig_for_resp = signaling.clone();
+        let srv_id = server_ep.identity().clone();
+        let resp_task = tokio::spawn(async move {
+            while let Some(raw) = offer_rx.recv().await {
+                let env: EncryptedRendezvousEnvelope = serde_json::from_slice(&raw).unwrap();
+                let msg =
+                    crate::rendezvous::decrypt_rendezvous_message(&srv_id.x25519_secret, &env)
+                        .unwrap();
+                if let RendezvousMessage::DialOffer {
+                    session_nonce,
+                    controller_ephemeral_pubkey,
+                    ..
+                } = msg
+                {
+                    let ans = RendezvousMessage::DialAnswer {
+                        session_nonce: session_nonce.clone(),
+                        device_name: "first-try-win-host".into(),
+                        cert_fingerprint: srv_id.fingerprint_hex.clone(),
+                        agent_candidates: vec![CandidateAddr {
+                            addr: nat_wan_addr,
+                            kind: CandidateKind::StunReflexive {
+                                symmetric_nat_hint: false,
+                            },
+                            interface_name: None,
+                        }],
+                    };
+                    let enc = crate::rendezvous::encrypt_rendezvous_message(
+                        &controller_ephemeral_pubkey,
+                        &ans,
+                    )
+                    .unwrap();
+                    let ans_topic =
+                        crate::rendezvous::answer_topic(&srv_id.rendezvous_room, &session_nonce);
+                    sig_for_resp
+                        .publish(&ans_topic, serde_json::to_vec(&enc).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        // Ticket contains unreachable remote LAN (`127.0.0.1:1`) + unmapped WAN `StunReflexive` (`nat_wan_addr`)
+        let ticket = server_ep.build_synced_ticket(
+            "first-try-win-host",
+            "first-try-tok",
+            vec![
+                CandidateAddr {
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    kind: CandidateKind::Lan,
+                    interface_name: Some("eth0".into()),
+                },
+                CandidateAddr {
+                    addr: nat_wan_addr,
+                    kind: CandidateKind::StunReflexive {
+                        symmetric_nat_hint: false,
+                    },
+                    interface_name: None,
+                },
+            ],
+        );
+
+        let client_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .expect("bind client");
+
+        // MUST succeed on Attempt 1 without poisoning `poisoned_clients`!
+        let sess = client_ep
+            .connect_ticket_parallel_with_transport(
+                &ticket,
+                signaling,
+                false,
+                "First-Try-Controller",
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("Attempt 1 must connect cleanly without premature STUN conntrack poisoning!");
+
+        assert_eq!(sess.device_name(), "first-try-win-host");
+        assert!(
+            poisoned_clients.lock().is_empty(),
+            "zero premature UDP packets may hit unmapped StunReflexive WAN port before DialOffer!"
+        );
+
+        sess.close("done");
+        resp_task.abort();
+        nat_proxy_task.abort();
+        server_ep.quinn_endpoint().close(0u32.into(), b"done");
+        srv_task.abort();
+    }
 }
