@@ -1,8 +1,8 @@
 //! Persisted P2P Hole-Punching Signaling configuration (`~/.apusdesk/mesh_settings.json`).
 //!
-//! Strictly configures the lightweight X25519-encrypted MQTT rendezvous broker and optional
+//! Strictly configures the lightweight X25519-encrypted WSS service and optional
 //! signaling room isolation key used during `ad1_...` Ticket NAT traversal handshakes.
-//! Zero desktop video/audio/input bytes ever traverse MQTT.
+//! Desktop video and input never traverse the signaling service.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,18 +10,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::rendezvous::{
-    CN_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER,
-    LEGACY_POISONED_CN_MQTT_BROKER_HOST, derive_mesh_namespace_id, parse_mqtt_broker_endpoint,
-    sanitize_mqtt_broker_endpoint,
-};
+use crate::rendezvous::{DEFAULT_SIGNAL_ENDPOINT, derive_mesh_namespace_id, public_signal_address};
 
 /// Persisted P2P Hole-Punching Signaling broker & optional room isolation key
 /// (`~/.apusdesk/mesh_settings.json`, symmetrically mirrored with `~/.zerotwo/mesh_settings.json`
 /// for backward compatibility with existing installations).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedMeshSettings {
-    /// `"cn"` (国内信令节点) | `"global"` (国际信令节点) | `"custom"` (自定义 MQTT 信令 host:port)
+    /// `"builtin"` or `"custom"` (private WSS).
     pub preset: String,
     #[serde(default)]
     pub custom_broker: String,
@@ -33,7 +29,7 @@ pub struct PersistedMeshSettings {
 impl Default for PersistedMeshSettings {
     fn default() -> Self {
         Self {
-            preset: "cn".to_string(),
+            preset: "builtin".to_string(),
             custom_broker: String::new(),
             mesh_key: String::new(),
         }
@@ -42,32 +38,31 @@ impl Default for PersistedMeshSettings {
 
 impl PersistedMeshSettings {
     pub fn normalized(mut self) -> Self {
-        self.preset = match self.preset.trim().to_ascii_lowercase().as_str() {
-            "global" => "global".to_string(),
-            "custom" => "custom".to_string(),
-            _ => "cn".to_string(),
-        };
         self.custom_broker = self.custom_broker.trim().to_string();
-        if self.preset == "custom"
-            && let Ok(parsed) = parse_mqtt_broker_endpoint(&self.custom_broker, true)
-            && parsed
-                .host
-                .eq_ignore_ascii_case(LEGACY_POISONED_CN_MQTT_BROKER_HOST)
+        if !self.custom_broker.starts_with("wss://")
+            || public_signal_address(&self.custom_broker).as_deref()
+                == Some(DEFAULT_SIGNAL_ENDPOINT)
         {
-            self.preset = "cn".to_string();
             self.custom_broker.clear();
         }
+        self.preset = if self.preset.trim().eq_ignore_ascii_case("custom")
+            && !self.custom_broker.is_empty()
+        {
+            "custom"
+        } else {
+            "builtin"
+        }
+        .into();
         self.mesh_key = self.mesh_key.trim().to_string();
         self
     }
 
     pub fn effective_broker(&self) -> String {
         match self.preset.as_str() {
-            "global" => GLOBAL_PUBLIC_MQTT_BROKER.to_string(),
-            "custom" if !self.custom_broker.trim().is_empty() => {
-                sanitize_mqtt_broker_endpoint(&self.custom_broker)
+            "custom" if self.custom_broker.trim().starts_with("wss://") => {
+                self.custom_broker.trim().to_owned()
             }
-            _ => CN_PUBLIC_MQTT_BROKER.to_string(),
+            _ => DEFAULT_SIGNAL_ENDPOINT.to_string(),
         }
     }
 
@@ -151,8 +146,7 @@ pub fn save_persisted_mesh_settings(settings: &PersistedMeshSettings) -> Result<
     Ok(())
 }
 
-/// Active MQTT broker and optional signaling room isolation key for X25519 P2P hole-punching
-/// rendezvous handshakes (`MqttRendezvousTransport`).
+/// Active WSS service and optional room isolation key for P2P handshakes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualMeshConfig {
     pub broker: String,
@@ -162,7 +156,7 @@ pub struct VirtualMeshConfig {
 impl Default for VirtualMeshConfig {
     fn default() -> Self {
         Self {
-            broker: DEFAULT_PUBLIC_MQTT_BROKER.to_string(),
+            broker: DEFAULT_SIGNAL_ENDPOINT.to_string(),
             namespace_key: String::new(),
         }
     }
@@ -172,9 +166,9 @@ impl VirtualMeshConfig {
     pub fn new(broker: impl Into<String>, namespace_key: impl Into<String>) -> Self {
         let b = broker.into();
         let clean_broker = if b.trim().is_empty() {
-            DEFAULT_PUBLIC_MQTT_BROKER.to_string()
+            DEFAULT_SIGNAL_ENDPOINT.to_string()
         } else {
-            sanitize_mqtt_broker_endpoint(&b)
+            b.trim().to_string()
         };
         Self {
             broker: clean_broker,
@@ -200,19 +194,19 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         let def = load_mesh_settings_from(&tmp);
-        assert_eq!(def.preset, "cn");
-        assert_eq!(def.effective_broker(), CN_PUBLIC_MQTT_BROKER);
+        assert_eq!(def.preset, "builtin");
+        assert_eq!(def.effective_broker(), DEFAULT_SIGNAL_ENDPOINT);
         assert!(def.to_virtual_mesh_config().namespace_id().is_none());
 
         let custom = PersistedMeshSettings {
             preset: " CUSTOM ".into(),
-            custom_broker: " 120.79.10.20:1883 ".into(),
+            custom_broker: " wss://signal.example.com ".into(),
             mesh_key: " team-alpha ".into(),
         };
         save_mesh_settings_to(&tmp, &custom).expect("save signaling settings");
         let loaded = load_mesh_settings_from(&tmp);
         assert_eq!(loaded.preset, "custom");
-        assert_eq!(loaded.effective_broker(), "120.79.10.20:1883");
+        assert_eq!(loaded.effective_broker(), "wss://signal.example.com");
         assert_eq!(loaded.mesh_key, "team-alpha");
         assert!(loaded.to_virtual_mesh_config().namespace_id().is_some());
 

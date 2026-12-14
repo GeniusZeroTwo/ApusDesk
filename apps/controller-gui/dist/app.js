@@ -1318,7 +1318,7 @@
   }
 
   listen("zerotwo://cursor-position", ({ payload }) => {
-    if (!state.connected || !payload) return;
+    if (!state.connected || !state.showRemoteCursor || !payload) return;
     state.remotePosition = payload;
     renderRemotePointer();
   });
@@ -1330,7 +1330,9 @@
       state.showRemoteCursor = check.checked;
       for (const other of cursorChecks) other.checked = check.checked;
       try { localStorage.setItem("apusdesk.showRemoteCursor", check.checked ? "1" : "0"); } catch (_) {}
+      resetRemoteCursorStyle();
       syncStageCursorStyle();
+      if (state.connected) onQualityChange();
     });
   }
 
@@ -1346,6 +1348,7 @@
   }
 
   function applyRemoteCursorShapeByte(cursorByte) {
+    if (!state.showRemoteCursor) return;
     if (typeof cursorByte !== "number" || cursorByte < 0 || cursorByte >= REMOTE_CURSOR_CSS_TABLE.length) {
       return;
     }
@@ -2013,6 +2016,7 @@
     if (needResendMonitorStream) {
       invoke("update_stream_quality", {
         monitorId: state.monitor.id,
+        hideCursor: !state.showRemoteCursor,
         fps: Number(el("fps-select").value),
         maxDimension: Number(el("res-select").value),
         quality: selectedQuality(),
@@ -2091,6 +2095,7 @@
 
       const dialParams = {
         ...state.lastConnectParams,
+        hide_cursor: !state.showRemoteCursor,
         fps: Number(el("fps-select").value),
         max_dimension: Number(el("res-select").value),
         quality: selectedQuality(),
@@ -2173,7 +2178,9 @@
     btns.forEach((b) => { b.disabled = true; b.textContent = "正在连接..."; });
     try {
       closeHardwareDecoder();
-      const info = await invoke("connect_session", { params });
+      const info = await invoke("connect_session", {
+        params: { ...params, hide_cursor: !state.showRemoteCursor },
+      });
       state.lastConnectParams = { ...params };
       state.preferredMonitorId = null;
       refreshConnectionHistory();
@@ -2182,6 +2189,7 @@
       const raw = String(err || "连接失败");
       if (
         raw.includes("100.126.x.y") ||
+        raw.includes("连接码使用了自定义信令节点") ||
         raw.includes("authentication rejected") ||
         raw.includes("配对密钥") ||
         raw.includes("Invalid IP:Port") ||
@@ -2191,7 +2199,7 @@
       } else if (raw.includes("timed out waiting for serverless rendezvous answer")) {
         showError(
           `P2P 打洞信令未收到被控端响应（直接尝试的候选地址也均未连通）。\n` +
-          `请优先检查被控端：1) 是否已升级到 v0.7.4+ 并开启「允许控制本机」；2) 请重新从被控端复制最新的 ad1_... 连接码（新版连接码会自动同步信令节点与私网口令配置）；3) 跨网环境也可使用双方公网 IPv6 或配合 Tailscale / EasyTier / ZeroTier 虚拟网 IP 直连。\n` +
+          `请确认两端都已升级到支持 WSS 的版本，使用相同的信令节点，并从被控端重新复制最新的 ad1_... 连接码。\n` +
           `原始信息：${raw}`
         );
       } else if (
@@ -2258,7 +2266,7 @@
         token: entry.token || null,
         fingerprint: entry.cert_fingerprint || null,
         rendezvous: entry.rendezvous !== false,
-        mqtt_broker: null,
+        signal_endpoint: null,
         fps: Number(el("fps-select").value),
         max_dimension: Number(el("res-select").value),
         quality: selectedQuality(),
@@ -2452,7 +2460,7 @@
       token: el("direct-token").value,
       fingerprint: el("direct-fp").value,
       rendezvous: el("rendezvous-check").checked,
-      mqtt_broker: null,
+      signal_endpoint: null,
       fps: Number(el("fps-select").value),
       max_dimension: Number(el("res-select").value),
       quality: selectedQuality(),
@@ -2517,6 +2525,7 @@
     if (!state.connected) return;
     invoke("update_stream_quality", {
       monitorId: selectedMonId,
+      hideCursor: !state.showRemoteCursor,
       fps: Number(el("fps-select").value),
       maxDimension: Number(el("res-select").value),
       quality: selectedQuality(),
@@ -3916,25 +3925,35 @@
     .catch(() => {});
 
   // ==================== P2P 跨网打洞信令节点与私网隔离口令配置 ====================
-  const MESH_PRESET_BROKERS = {
-    cn: "mqtt.yyzlab.com.cn:1883",
-    global: "broker.emqx.io:8883",
-  };
+  const BUILTIN_SIGNAL = "wss://apusdesk.alienware.eu.org";
 
   function syncMeshPresetRowVisibility() {
-    const preset = el("mesh-preset-select")?.value || "cn";
+    const preset = el("mesh-preset-select")?.value || "builtin";
     const customRow = el("mesh-custom-broker-row");
     if (customRow) {
       customRow.classList.toggle("hidden", preset !== "custom");
     }
+    el("mesh-wss-token-row").classList.toggle("hidden", preset !== "custom");
+  }
+
+  el("mesh-custom-broker-input").addEventListener("input", () => {
+    el("mesh-wss-token").value = "";
+    syncMeshPresetRowVisibility();
+  });
+
+  function customMeshBroker() {
+    const address = el("mesh-custom-broker-input").value.trim();
+    const token = el("mesh-wss-token").value.trim();
+    return address.startsWith("wss://") && token
+      ? `wss://${token}@${address.slice(6)}` : address;
   }
 
   function currentFormMeshBroker() {
-    const preset = el("mesh-preset-select")?.value || "cn";
+    const preset = el("mesh-preset-select")?.value || "builtin";
     if (preset === "custom") {
-      return (el("mesh-custom-broker-input")?.value || "").trim();
+      return customMeshBroker();
     }
-    return MESH_PRESET_BROKERS[preset] || MESH_PRESET_BROKERS.cn;
+    return BUILTIN_SIGNAL;
   }
 
   function renderMeshSettingsUi(cfg) {
@@ -3943,20 +3962,23 @@
     const customInp = el("mesh-custom-broker-input");
     const keyInp = el("mesh-key-input");
     const pill = el("mesh-active-status-pill");
-    if (presetSel) presetSel.value = cfg.preset || "cn";
-    if (customInp) customInp.value = cfg.custom_broker || "";
+    if (presetSel) presetSel.value = cfg.preset || "builtin";
+    const saved = cfg.custom_broker || "";
+    const wss = saved.match(/^wss:\/\/([a-f0-9]{64})@(.+)$/);
+    if (customInp) customInp.value = wss ? `wss://${wss[2]}` : saved;
+    el("mesh-wss-token").value = wss ? wss[1] : "";
     if (keyInp) keyInp.value = cfg.mesh_key || "";
     syncMeshPresetRowVisibility();
     if (pill) {
       const nsTag = cfg.namespace_isolated ? " · 信令已隔离" : "";
-      pill.textContent = `${cfg.effective_broker || MESH_PRESET_BROKERS.cn}${nsTag}`;
+      pill.textContent = `${cfg.effective_broker || BUILTIN_SIGNAL}${nsTag}`;
       pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--accent)";
     }
     const homeHint = el("home-mesh-hint");
     if (homeHint) {
       homeHint.textContent = cfg.namespace_isolated
-        ? `纯原生 P2P 直连 · 私网打洞信令已隔离 (${cfg.effective_broker || MESH_PRESET_BROKERS.cn})`
-        : `纯原生 P2P 直连（零中转）· 打洞信令: ${cfg.effective_broker || MESH_PRESET_BROKERS.cn}`;
+        ? `纯原生 P2P 直连 · 私网打洞信令已隔离 (${cfg.effective_broker || BUILTIN_SIGNAL})`
+        : `纯原生 P2P 直连（零中转）· 打洞信令: ${cfg.effective_broker || BUILTIN_SIGNAL}`;
     }
   }
 
@@ -4033,12 +4055,12 @@
     const btn = el("test-mesh-broker-btn");
     const targetBroker = currentFormMeshBroker();
     if (!targetBroker) {
-      setMeshFeedback("请先填写自定义 MQTT 信令地址 host:port 再进行测速", "err");
+      setMeshFeedback("请先填写自定义信令地址再进行测速", "err");
       return;
     }
     btn.disabled = true;
     btn.textContent = "测速中...";
-    setMeshFeedback(`正在测试 ${targetBroker} 信令连通性与往返延迟...`, "muted");
+    setMeshFeedback("正在测试信令连通性与往返延迟...", "muted");
     try {
       const res = await invoke("test_virtual_mesh_broker", { broker: targetBroker });
       setMeshFeedback(`✓ ${res.broker} 信令连通正常 · 往返延迟 ${res.rtt_ms} ms`, "ok");
@@ -4052,8 +4074,8 @@
 
   async function saveVirtualMeshSettings() {
     const btn = el("save-mesh-settings-btn");
-    const preset = el("mesh-preset-select")?.value || "cn";
-    const customBroker = (el("mesh-custom-broker-input")?.value || "").trim();
+    const preset = el("mesh-preset-select")?.value || "builtin";
+    const customBroker = customMeshBroker();
     const meshKey = (el("mesh-key-input")?.value || "").trim();
     if (btn) {
       btn.disabled = true;
@@ -4090,7 +4112,7 @@
   });
 
   el("save-mesh-settings-btn")?.addEventListener("click", saveVirtualMeshSettings);
-  [el("mesh-custom-broker-input"), el("mesh-key-input")].forEach((inp) => {
+  [el("mesh-custom-broker-input"), el("mesh-wss-token"), el("mesh-key-input")].forEach((inp) => {
     inp?.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();

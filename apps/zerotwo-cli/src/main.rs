@@ -46,7 +46,7 @@ struct Cli {
 
 #[derive(Debug, Clone, ClapArgs)]
 struct TargetOpts {
-    /// Shareable `zt1_...` connection ticket printed by `zerotwo-daemon`.
+    /// Shareable `ad1_...` connection ticket printed by `zerotwo-daemon`.
     #[arg(long, global = true, env = "ZEROTWO_TICKET")]
     ticket: Option<String>,
 
@@ -74,14 +74,17 @@ struct TargetOpts {
     #[arg(long, global = true, default_value_t = DEFAULT_LAN_DISCOVERY_PORT)]
     discovery_port: u16,
 
-    /// Perform serverless X25519-encrypted MQTT rendezvous + simultaneous UDP hole punching.
-    #[arg(long, global = true)]
+    /// Accepted for compatibility; WSS is on by default for tickets.
+    #[arg(long, global = true, hide = true, conflicts_with = "no_rendezvous")]
     rendezvous: bool,
 
-    /// Public or private MQTT broker (`host:port`) used when `--rendezvous` or Virtual IPv4 is enabled
-    /// (defaults to saved GUI setting or `broker-cn.emqx.io:8883`).
-    #[arg(long, global = true, env = "ZEROTWO_MQTT_BROKER")]
-    mqtt_broker: Option<String>,
+    /// Dial only the addresses in the ticket without contacting the WSS service.
+    #[arg(long, global = true)]
+    no_rendezvous: bool,
+
+    /// WSS signaling endpoint (defaults to the saved setting or built-in ApusDesk service).
+    #[arg(long, global = true, env = "APUSDESK_SIGNAL_ENDPOINT")]
+    signal_endpoint: Option<String>,
 
     /// Optional Virtual Mesh Subnet Isolation Key (defaults to saved GUI setting if omitted).
     #[arg(long, global = true, env = "ZEROTWO_MESH_KEY")]
@@ -194,7 +197,7 @@ async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTw
     let ep = ZeroTwoEndpoint::bind(0, NodeIdentity::generate()?)?;
     let saved_mesh = load_persisted_mesh_settings();
     let active_broker = opts
-        .mqtt_broker
+        .signal_endpoint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -228,7 +231,7 @@ async fn dial_p2p_session(opts: &TargetOpts, client_name: &str) -> Result<ZeroTw
 
     if let Some(raw_ticket) = &opts.ticket {
         let ticket = ConnectionTicket::decode(raw_ticket)?;
-        let broker_opt = opts.rendezvous.then_some(mesh_cfg.broker.as_str());
+        let broker_opt = (!opts.no_rendezvous).then_some(mesh_cfg.broker.as_str());
         let initial_sess = ep
             .connect_ticket_parallel(&ticket, broker_opt, true, client_name, timeout)
             .await?;

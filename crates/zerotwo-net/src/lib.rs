@@ -34,11 +34,8 @@ pub use punch_socket::{
     expand_punch_targets_with_port_prediction, normalize_socket_addr,
 };
 pub use rendezvous::{
-    CN_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_MQTT_BROKER, GLOBAL_PUBLIC_MQTT_BROKER,
-    InMemoryRendezvousBroker, LEGACY_POISONED_CN_MQTT_BROKER_HOST, MqttRendezvousTransport,
-    ParsedMqttBroker, RendezvousTransport, derive_mesh_namespace_id, parse_mqtt_broker_endpoint,
-    probe_mqtt_broker_rtt_ms, sanitize_mqtt_broker_endpoint, standby_public_mqtt_broker,
-    strip_mqtt_broker_credentials,
+    DEFAULT_SIGNAL_ENDPOINT, InMemoryRendezvousBroker, RendezvousTransport, connect_signaling,
+    derive_mesh_namespace_id, probe_signal_rtt_ms, public_signal_address, validate_signal_endpoint,
 };
 pub use stun::{
     DEFAULT_PUBLIC_STUN_SERVERS, STUN_STRIDE_TAG_PREFIX, StunProbeReport, parse_stun_stride_tag,
@@ -115,7 +112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_100_126_direct_dial_fails_fast_and_tickets_skip_legacy_relay_and_bypass_offline_mqtt() {
+    async fn legacy_100_126_direct_dial_fails_fast_and_tickets_skip_legacy_relay_and_bypass_offline_wss() {
         use zerotwo_proto::{
             CandidateAddr, CandidateKind, OverlayProvider, PermissionLevel, RpcRequest,
             RpcResponse, SystemInfo, read_frame, write_frame,
@@ -136,7 +133,7 @@ mod tests {
             .expect("100.126.x.y direct dial must be rejected immediately");
         assert!(
             t0.elapsed() < Duration::from_millis(200),
-            "100.126.x.y rejection must be instant without attempting MQTT mount, took {:?}",
+            "100.126.x.y rejection must be instant without attempting WSS mount, took {:?}",
             t0.elapsed()
         );
         assert!(
@@ -144,7 +141,7 @@ mod tests {
             "unexpected error message: {err:#}"
         );
 
-        // 2. Spin up a real local QUIC responder + an unreachable TCP port simulating offline MQTT broker
+        // 2. Spin up a real local QUIC responder.
         let server_id = NodeIdentity::generate().unwrap();
         let server_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), server_id)
             .expect("bind local server");
@@ -180,11 +177,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
         });
 
-        // Reserve and immediately drop a local TCP listener so the port refuses connections immediately
-        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
-        drop(dead_tcp);
-
         // Build an `ad1_...` ticket containing BOTH a legacy `100.126.x.y` candidate AND real local UDP!
         let mixed_ticket = server_ep.build_ticket(
             "lan-pure-p2p-host",
@@ -206,17 +198,17 @@ mod tests {
         );
 
         // 3. Parallel ticket dial skips `100.126.x.y` AND succeeds immediately over direct UDP even
-        //    though the MQTT signaling broker is unreachable!
+        //    though the signaling service is unavailable.
         let sess = client_ep
             .connect_ticket_parallel(
                 &mixed_ticket,
-                Some(&dead_broker),
+                Some("legacy.example.com:1883"),
                 false,
                 "Pure-P2P-Test",
                 Duration::from_secs(3),
             )
             .await
-            .expect("ad1_ ticket must succeed directly over LAN/UDP when MQTT broker is offline");
+            .expect("ad1_ ticket must succeed directly over LAN/UDP when WSS broker is offline");
         assert_eq!(sess.remote_addr(), server_addr);
         assert_eq!(sess.device_name(), "lan-pure-p2p-host");
         sess.close("done");
@@ -224,7 +216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_ticket_parallel_fast_fails_auth_and_dead_mqtt_and_closes_losing_race_branch() {
+    async fn connect_ticket_parallel_fast_fails_auth_and_dead_wss_and_closes_losing_race_branch() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use zerotwo_proto::{
@@ -238,37 +230,6 @@ mod tests {
         let server_addr = server_ep.local_addr().unwrap();
         let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
             .expect("bind client");
-
-        // 1. Strict MQTT connect against a closed local port MUST fail fast (~250ms), never hang 11s!
-        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
-        drop(dead_tcp);
-
-        let t0 = std::time::Instant::now();
-        let mqtt_err = MqttRendezvousTransport::connect_strict(
-            &dead_broker,
-            false,
-            Duration::from_secs(4),
-        )
-        .await
-        .err()
-        .expect("connect_strict against dead port must return Err");
-        // Windows Winsock loopback TCP RST takes ~2.05s internally per connect attempt,
-        // whereas Unix returns ECONNREFUSED in <1ms; either must still fast-fail well under the old 11s hang.
-        let fast_fail_ceiling = if cfg!(target_os = "windows") {
-            Duration::from_millis(3600)
-        } else {
-            Duration::from_secs(2)
-        };
-        assert!(
-            t0.elapsed() < fast_fail_ceiling,
-            "connect_strict must fail fast on connection refused, took {:?}",
-            t0.elapsed()
-        );
-        assert!(
-            mqtt_err.to_string().contains("不可达") || mqtt_err.to_string().contains("超时"),
-            "unexpected strict mqtt error: {mqtt_err:#}"
-        );
 
         // 2. Spawn live server tracking active open QUIC connections + rejecting wrong token
         let open_conns = Arc::new(AtomicUsize::new(0));
@@ -331,21 +292,14 @@ mod tests {
                 interface_name: Some("lo0".into()),
             }],
         );
-        // Use a blackhole/non-responsive local TCP listener that accepts TCP but never sends ConnAck
-        let stall_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stall_broker = format!("tcp://{}", stall_tcp.local_addr().unwrap());
-        let stall_task = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((s, _)) = stall_tcp.accept().await {
-                held.push(s);
-            }
-        });
+        // No host subscribes to this broker: offers are accepted but never answered.
+        let stall_broker = Arc::new(InMemoryRendezvousBroker::new());
 
         let t_auth = std::time::Instant::now();
         let auth_err = client_ep
-            .connect_ticket_parallel(
+            .connect_ticket_parallel_with_transport(
                 &bad_ticket,
-                Some(&stall_broker),
+                stall_broker,
                 false,
                 "Race-Test",
                 Duration::from_secs(5),
@@ -359,10 +313,9 @@ mod tests {
         );
         assert!(
             t_auth.elapsed() < Duration::from_secs(1),
-            "auth rejection must fail fast without waiting for stalled MQTT broker, took {:?}",
+            "auth rejection must fail fast without waiting for stalled WSS broker, took {:?}",
             t_auth.elapsed()
         );
-        stall_task.abort();
 
         // 2b. Simultaneous Direct + InMemoryRendezvous race: winner succeeds AND any losing branch
         //     QUIC connection closes cleanly so only 1 active session remains on the server!
@@ -1097,7 +1050,7 @@ mod tests {
                 if topic.ends_with("/offer") {
                     let attempt = self.offer_attempts.fetch_add(1, Ordering::AcqRel);
                     if attempt == 0 {
-                        // Simulate a transient MQTT broker drop or host mid-reconnect on the 1st offer!
+                        // Simulate a transient WSS broker drop or host mid-reconnect on the 1st offer!
                         return Box::pin(async { Ok(()) });
                     }
                 }
@@ -1321,11 +1274,8 @@ mod tests {
         .expect("bind server");
         let server_addr = server_ep.local_addr().unwrap();
 
-        // Host has custom broker (with credentials) AND a private signaling key `"secret-room-02"`
-        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
-            "mqtts://admin:topsecret@mqtt.corp.example:8883",
-            "secret-room-02",
-        ));
+        let private = format!("wss://{}@signal.example.org", "a".repeat(64));
+        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(&private, "secret-room-02"));
 
         let synced_ticket = server_ep.build_synced_ticket(
             "synced-win-host",
@@ -1342,28 +1292,16 @@ mod tests {
             serde_json::to_vec(&ConnectionTicket::decode(&encoded).unwrap()).unwrap(),
         )
         .unwrap();
-        assert!(!raw_json.contains("topsecret"));
+        assert!(!raw_json.contains(&"a".repeat(64)));
         assert!(!raw_json.contains("secret-room-02"));
         assert_eq!(
             synced_ticket.rendezvous_broker.as_deref(),
-            Some("mqtt.corp.example:8883")
+            Some("wss://signal.example.org")
         );
         assert!(synced_ticket.rendezvous_ns.is_some());
 
-        // Broker resolution syncs host's broker over mismatched local default, while preserving
-        // local credentials if controller configured the same corporate host:port!
-        assert_eq!(
-            resolve_effective_ticket_broker(&synced_ticket, Some(CN_PUBLIC_MQTT_BROKER)).as_deref(),
-            Some("mqtt.corp.example:8883")
-        );
-        assert_eq!(
-            resolve_effective_ticket_broker(
-                &synced_ticket,
-                Some("mqtts://ctrl:pw2@mqtt.corp.example:8883")
-            )
-            .as_deref(),
-            Some("mqtts://ctrl:pw2@mqtt.corp.example:8883")
-        );
+        assert_eq!(resolve_effective_ticket_broker(&synced_ticket, Some(DEFAULT_SIGNAL_ENDPOINT)), None);
+        assert_eq!(resolve_effective_ticket_broker(&synced_ticket, Some(&private)), Some(private));
 
         let srv_ep_clone = server_ep.clone();
         let srv_task = tokio::spawn(async move {
@@ -1410,7 +1348,7 @@ mod tests {
         // pasting `synced_ticket` MUST auto-sync namespace and succeed!
         let ctrl_empty = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
             .expect("bind ctrl");
-        ctrl_empty.set_virtual_mesh_config(VirtualMeshConfig::new(CN_PUBLIC_MQTT_BROKER, ""));
+        ctrl_empty.set_virtual_mesh_config(VirtualMeshConfig::new(DEFAULT_SIGNAL_ENDPOINT, ""));
         let sess1 = ctrl_empty
             .connect_via_rendezvous(
                 &synced_ticket,
@@ -1427,7 +1365,7 @@ mod tests {
         // Case 2: Host has EMPTY `mesh_key` (`""`), Controller has leftover `"stale-key"` ->
         // pasting Host's `synced_ticket` MUST override Controller's stale key with `None` and succeed!
         rv_responder.abort();
-        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(CN_PUBLIC_MQTT_BROKER, ""));
+        server_ep.set_virtual_mesh_config(VirtualMeshConfig::new(DEFAULT_SIGNAL_ENDPOINT, ""));
         let rv_responder2 = server_ep
             .spawn_rendezvous_responder(broker.clone(), "synced-win-host".into(), false)
             .await
@@ -1444,7 +1382,7 @@ mod tests {
         let ctrl_stale = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
             .expect("bind ctrl 2");
         ctrl_stale.set_virtual_mesh_config(VirtualMeshConfig::new(
-            GLOBAL_PUBLIC_MQTT_BROKER,
+            DEFAULT_SIGNAL_ENDPOINT,
             "stale-leftover-key",
         ));
         let sess2 = ctrl_stale
@@ -1525,7 +1463,7 @@ mod tests {
             }
         });
 
-        // Custom signaling transport that delays `DialOffer` by 60ms (realistic WAN MQTT RTT),
+        // Custom signaling transport that delays `DialOffer` by 60ms (realistic WAN WSS RTT),
         // flips `host_opened = true` when the host publishes `DialAnswer`, and rewrites the
         // host's advertised candidate in `DialAnswer` to `nat_wan_addr` (`StunReflexive`).
         struct DelayedNatSignaling {

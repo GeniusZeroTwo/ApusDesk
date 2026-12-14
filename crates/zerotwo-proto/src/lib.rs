@@ -289,8 +289,7 @@ pub struct ConnectionTicket {
     /// Optional serverless rendezvous room identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendezvous_room: Option<String>,
-    /// Optional signaling MQTT broker (`host:port`, stripped of credentials) advertised by the host
-    /// so pasting an `ad1_...` ticket automatically syncs the controller's signaling broker.
+    /// Optional credential-free WSS origin, checked against the controller's local configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendezvous_broker: Option<String>,
     /// Optional 16-hex-char SHA-256 signaling namespace tag derived from the host's `mesh_key`
@@ -879,6 +878,10 @@ pub enum RpcRequest {
         codec: LiveMediaCodec,
         #[serde(default)]
         prefer_uni_stream: bool,
+        /// Suppress the remote pointer for this viewer, including cursor-only
+        /// frames. Older clients omit this field and still receive the cursor.
+        #[serde(default)]
+        hide_cursor: bool,
     },
     /// Picture Loss Indication (PLI): asks agent to emit an immediate full IDR/Keyframe.
     RequestKeyFrame,
@@ -1394,7 +1397,7 @@ pub struct MediaRect {
 }
 
 /// Compact binary media frame transmitted over a QUIC Unidirectional Stream (`ZTM2`),
-/// eliminating multi-chunk UDP/MQTT datagram loss (`(1 - p)^N`) while supporting
+/// eliminating multi-chunk UDP datagram loss (`(1 - p)^N`) while supporting
 /// tile-merged dirty-rectangle incremental updates and backward-compatible real-time OS cursor sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UniMediaFrame {
@@ -1633,7 +1636,7 @@ mod tests {
             pairing_token: "secret123".into(),
             x25519_pubkey: Some([7u8; 32]),
             rendezvous_room: Some("room-xyz".into()),
-            rendezvous_broker: Some("mqtt.yyzlab.com.cn:1883".into()),
+            rendezvous_broker: Some("wss://apusdesk.alienware.eu.org".into()),
             rendezvous_ns: Some("a1b2c3d4e5f60718".into()),
             candidates: vec![
                 CandidateAddr {

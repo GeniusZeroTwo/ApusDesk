@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.8"
+version = "0.7.9"
 edition = "2024"
 license = "MIT"
 
@@ -47,12 +47,13 @@ chacha20poly1305 = "0.10"
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 rand = "0.8"
 
-# Networking: QUIC, TLS, Virtual Overlay IP discovery, Serverless MQTT
+# Networking: QUIC, TLS, Virtual Overlay IP discovery, WSS signaling
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen = "0.14"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.16"
-rumqttc = { version = "0.25", default-features = false, features = ["use-rustls"] }
+ring = "0.17"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 rustls-native-certs = "0.8"
 
 # Screen capture & image processing (pure Rust SIMD encoders for high-FPS remote desktop)

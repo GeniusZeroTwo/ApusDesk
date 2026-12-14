@@ -177,6 +177,7 @@ async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64
             quality: 92,
             codec,
             prefer_uni_stream: true,
+            hide_cursor: false,
         })
         .await
         .unwrap();

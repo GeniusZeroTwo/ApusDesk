@@ -1,7 +1,7 @@
 //! `zerotwo-daemon`: Zero-CLI automatic controlled-side P2P QUIC + AI MCP Agent.
 //!
 //! Double-clicking `zerotwo-daemon(.exe)` with zero arguments automatically:
-//! 1. Listens on UDP `19020` with Serverless X25519 MQTT NAT Hole Punching (`rendezvous`) enabled.
+//! 1. Listens on UDP `19020` with Serverless X25519 WSS NAT Hole Punching (`rendezvous`) enabled.
 //! 2. Loads/persists fixed device TLS identity & 16-char pairing token (`~/.zerotwo/`).
 //! 3. Copies the `zt1_...` P2P Connection Ticket to clipboard & writes `ZeroTwo-Connection-Info.txt`.
 //! 4. Registers silent `--background` OS login auto-start on Windows (`HKCU\...\Run`).
@@ -26,8 +26,8 @@ use zerotwo_control::{
     run_native_overlay_helper_from_stdin, spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    LanAdvertiseConfig, LanDiscoveryResponder, MqttRendezvousTransport, NodeIdentity,
-    VirtualMeshConfig, ZeroTwoEndpoint,
+    LanAdvertiseConfig, LanDiscoveryResponder, NodeIdentity, VirtualMeshConfig, ZeroTwoEndpoint,
+    connect_signaling, public_signal_address,
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, PermissionLevel,
@@ -80,18 +80,17 @@ struct Args {
     #[arg(long)]
     no_stun: bool,
 
-    /// Serverless X25519 MQTT rendezvous is now ENABLED BY DEFAULT (kept for CLI backward compatibility).
-    #[arg(long)]
+    /// Accepted for compatibility; WSS is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_rendezvous")]
     rendezvous: bool,
 
-    /// Disable serverless X25519 MQTT rendezvous listener (LAN / Virtual Overlay IP direct only).
+    /// Disable serverless X25519 WSS rendezvous listener (LAN / Virtual Overlay IP direct only).
     #[arg(long)]
     no_rendezvous: bool,
 
-    /// Public or private MQTT broker (`host:port`) used for virtual networking & P2P rendezvous
-    /// (defaults to saved GUI setting or `broker-cn.emqx.io:8883`).
-    #[arg(long, env = "ZEROTWO_MQTT_BROKER")]
-    mqtt_broker: Option<String>,
+    /// WSS signaling endpoint (defaults to the saved setting or built-in ApusDesk service).
+    #[arg(long, env = "APUSDESK_SIGNAL_ENDPOINT")]
+    signal_endpoint: Option<String>,
 
     /// Optional Virtual Mesh Subnet Isolation Key (must match controller if non-empty).
     #[arg(long, env = "ZEROTWO_MESH_KEY")]
@@ -205,7 +204,7 @@ async fn async_main() -> Result<()> {
 
     let saved_mesh = load_persisted_mesh_settings();
     let active_broker = args
-        .mqtt_broker
+        .signal_endpoint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -224,35 +223,37 @@ async fn async_main() -> Result<()> {
     let bound_port = endpoint.bound_port()?;
     let hostname = detect_hostname();
 
-    // Serverless X25519 P2P hole-punching rendezvous signaling is enabled by default unless `--no-rendezvous` or `--json` (without explicit `--rendezvous`)
-    let enable_rendezvous = if args.no_rendezvous {
-        false
-    } else if args.json {
-        args.rendezvous
-    } else {
-        true
-    };
-
     let (candidates, stun_report) = endpoint.gather_candidates(!args.no_stun, None).await?;
-    let ticket = endpoint.build_ticket(&hostname, &pairing_token, candidates.clone());
+    let mut ticket = endpoint.build_synced_ticket(&hostname, &pairing_token, candidates.clone());
+    if args.no_rendezvous {
+        ticket.rendezvous_broker = None;
+        ticket.rendezvous_ns = None;
+        ticket.rendezvous_room = None;
+        ticket.x25519_pubkey = None;
+    }
     let encoded_ticket = ticket.encode()?;
 
     let mut rendezvous_active = false;
-    if enable_rendezvous {
-        match MqttRendezvousTransport::connect(&mesh_cfg.broker, true).await {
-            Ok(mqtt) => {
-                endpoint
-                    .spawn_rendezvous_responder(mqtt, hostname.clone(), !args.no_stun)
-                    .await?;
+    let mut responder_task = None;
+    if !args.no_rendezvous {
+        let start_signal = async {
+            let transport = connect_signaling(&mesh_cfg.broker, endpoint.identity(), None)?;
+            endpoint
+                .spawn_rendezvous_responder(transport, hostname.clone(), !args.no_stun)
+                .await
+        };
+        match start_signal.await {
+            Ok(responder) => {
+                responder_task = Some(responder);
                 rendezvous_active = true;
                 tracing::info!(
                     "Serverless X25519 rendezvous active on {} (room {})",
-                    mesh_cfg.broker,
+                    public_signal_address(&mesh_cfg.broker).unwrap_or_default(),
                     identity.rendezvous_room
                 );
             }
             Err(e) => {
-                tracing::warn!("Failed connecting serverless MQTT rendezvous broker: {e:#}");
+                tracing::warn!("WSS signaling unavailable, direct connections still active: {e:#}");
             }
         }
     }
@@ -439,6 +440,10 @@ async fn async_main() -> Result<()> {
         }
     }
     hotkey_task.abort();
+    if let Some(responder) = responder_task {
+        responder.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), responder).await;
+    }
     if let Some(resp) = lan_responder {
         resp.shutdown();
     }

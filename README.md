@@ -17,7 +17,7 @@ ApusDesk unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigr
    - **Tier 4 — RFC 5389 STUN + Serverless X25519 Encrypted NAT Hole Punching**:
      - Multiplexes STUN Binding probes, `ZT02PING`/`ZT02PONG` simultaneous UDP hole-punching packets, and `quinn` TLS 1.3 traffic on the **exact same UDP port** (`PunchingUdpSocket`).
      - Detects Cone vs. Symmetric NAT by comparing reflexive port mappings across multiple public STUN servers.
-     - Optional serverless rendezvous over public TLS MQTT using ephemeral **X25519 ECDH + ChaCha20-Poly1305 AEAD** envelopes (~220 bytes).
+      - Built-in WSS signaling at `wss://apusdesk.alienware.eu.org` with automatic Ed25519 challenge verification and **X25519 ECDH + ChaCha20-Poly1305 AEAD** envelopes. Upgrade both endpoints and copy a fresh ticket. Private WSS nodes remain optional.
 
 2. **Dual-Plane QUIC Multiplexing (Strict mTLS 1.3) + 60fps Hardware H.264 + Local IPC Sharing**
    - **Strict Mutual TLS 1.3**: Every QUIC handshake requires a valid client TLS 1.3 certificate (`CertificateVerify`) plus SHA-256 server fingerprint pinning and constant-time session token authentication.
@@ -63,8 +63,8 @@ ZeroTwo/
 
 ```bash
 cargo run --release -p zerotwo-daemon -- --port 19020
-# Optional: enable serverless cross-NAT MQTT rendezvous listener
-cargo run --release -p zerotwo-daemon -- --port 19020 --rendezvous
+# Optional: direct connections only, without WSS signaling
+cargo run --release -p zerotwo-daemon -- --port 19020 --no-rendezvous
 ```
 
 On macOS, grant **Screen Recording** and **Accessibility** permissions to your terminal or the `zerotwo-daemon` binary when prompted.

@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$Version = "0.7.8"
+$Version = "0.7.9"
 Write-Host "==> [1/2] Building unified all-in-one Windows x64 ApusDesk.exe..."
 cargo build --release -p zerotwo-controller-gui
 

@@ -779,6 +779,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
             quality: 65,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: false,
+            hide_cursor: false,
         })
         .await
         .unwrap();
@@ -818,6 +819,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
             quality: 90,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
+            hide_cursor: false,
         })
         .await
         .unwrap();
@@ -857,7 +859,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
 
     // 9. Verify dialing removed v0.6 built-in Virtual Relay (`100.126.x.y:port`) immediately
     //    fails fast with a helpful Chinese deprecation message, while `ad1_...` tickets containing
-    //    legacy `100.126.x.y` candidates skip them cleanly and connect over real UDP even if MQTT is offline!
+    //    legacy `100.126.x.y` candidates skip them cleanly and connect over real UDP even if WSS is offline!
     let host_ep = ZeroTwoEndpoint::bind_addr(
         "127.0.0.1:0".parse().unwrap(),
         NodeIdentity::generate().unwrap(),
@@ -885,7 +887,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
     )
     .unwrap();
 
-    // Legacy 100.126.x.y direct dial MUST immediately fail fast without attempting MQTT mount
+    // Legacy 100.126.x.y direct dial MUST immediately fail fast without contacting WSS
     let legacy_err = ctrl_ep
         .connect_direct(
             "100.126.44.11:50620".parse().unwrap(),
@@ -904,11 +906,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
         "unexpected error: {legacy_err:#}"
     );
 
-    // Mixed `ad1_...` ticket with legacy 100.126.x.y + real UDP succeeds immediately even with dead MQTT
-    let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
-    drop(dead_tcp);
-
+    // Mixed `ad1_...` ticket with legacy 100.126.x.y + real UDP succeeds even without signaling
     let mixed_ticket = host_ep.build_ticket(
         "pure-p2p-host",
         "pure-p2p-token-999",
@@ -930,13 +928,13 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
     let direct_sess = ctrl_ep
         .connect_ticket_parallel(
             &mixed_ticket,
-            Some(&dead_broker),
+            Some("legacy.example.com:1883"),
             false,
             "Pure-P2P-Ticket-Test",
             Duration::from_secs(5),
         )
         .await
-        .expect("ad1_ ticket must skip 100.126.x.y and succeed directly even when MQTT is offline");
+        .expect("ad1_ ticket must skip 100.126.x.y and succeed directly even when WSS is offline");
     assert_eq!(
         direct_sess.remote_addr(),
         host_addr,
@@ -1290,6 +1288,7 @@ async fn lan_zero_config_discovery_60fps_h264_pli_overlay_and_input_release_e2e(
             quality: 72,
             codec: LiveMediaCodec::H264AnnexB,
             prefer_uni_stream: false,
+            hide_cursor: false,
         })
         .await
         .unwrap();
@@ -1769,7 +1768,7 @@ async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_si
     let expected_fp = agent_id.fingerprint_hex.clone();
     let agent_ep = ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_id).unwrap();
     agent_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
-        "broker-cn.emqx.io:8883",
+        zerotwo_net::DEFAULT_SIGNAL_ENDPOINT,
         "corp-mesh-alpha",
     ));
     let agent_phys_addr = agent_ep.local_addr().unwrap();
@@ -1815,7 +1814,7 @@ async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_si
         NodeIdentity::generate().unwrap(),
     )
     .unwrap();
-    outsider_ep.set_virtual_mesh_config(VirtualMeshConfig::new("broker-cn.emqx.io:8883", ""));
+    outsider_ep.set_virtual_mesh_config(VirtualMeshConfig::default());
     let outsider_res = tokio::time::timeout(
         Duration::from_millis(350),
         outsider_ep.connect_via_rendezvous(
@@ -1839,7 +1838,7 @@ async fn negotiate_direct_p2p_upgrades_high_rtt_external_overlay_and_isolates_si
     )
     .unwrap();
     team_ep.set_virtual_mesh_config(VirtualMeshConfig::new(
-        "broker-cn.emqx.io:8883",
+        zerotwo_net::DEFAULT_SIGNAL_ENDPOINT,
         "corp-mesh-alpha",
     ));
     let team_sess = team_ep
@@ -2140,6 +2139,7 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
             quality: 92,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
+            hide_cursor: false,
         })
         .await
         .expect("ConfigureLiveStream over DERP succeeds");
@@ -2276,6 +2276,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
             quality: 85,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
+            hide_cursor: false,
         })
         .await
         .expect("ConfigureLiveStream succeeds");
@@ -2356,6 +2357,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
             quality: 90,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
+            hide_cursor: false,
         })
         .await
         .expect("mid-session ConfigureLiveStream succeeds");
@@ -2368,6 +2370,81 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         }
     };
     assert_eq!(cur_ns.cursor_shape.unwrap().as_css_cursor(), "ns-resize");
+
+    // The second viewer can opt out without changing the host pointer or
+    // suppressing the first viewer's cursor updates.
+    let configure = |hide_cursor| RpcRequest::ConfigureLiveStream {
+        enabled: true,
+        monitor_id: Some(1),
+        fps: 60,
+        max_dimension: 960,
+        quality: 85,
+        codec: LiveMediaCodec::Jpeg,
+        prefer_uni_stream: true,
+        hide_cursor,
+    };
+    second_sess.rpc(configure(true)).await.unwrap();
+    let hidden = tokio::time::timeout(Duration::from_secs(3), next_ztm2(second_sess.clone()))
+        .await
+        .unwrap();
+    assert!(hidden.keyframe && hidden.cursor_shape.is_none());
+    mock_ctrl.set_cursor_shape(RemoteCursorShape::Pointer);
+    second_sess
+        .send_fast_pointer(FastPointerDatagram {
+            seq: 1,
+            monitor_id: 1,
+            logical_x: 123,
+            logical_y: 234,
+        })
+        .unwrap();
+    let next_position = |sess: zerotwo_net::ZeroTwoClientSession| async move {
+        loop {
+            let pkt = sess.read_datagram().await.unwrap();
+            if let Some(pos) = zerotwo_proto::CursorPositionDatagram::decode(&pkt) {
+                return (pos.x, pos.y);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while next_position(direct_sess.clone()).await != (123, 234) {}
+    })
+    .await
+    .expect("hidden pointer must still accept input and update the other viewer");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), next_position(second_sess.clone()))
+            .await
+            .is_err()
+    );
+    second_sess.rpc(configure(false)).await.unwrap();
+    let pos = tokio::time::timeout(Duration::from_secs(2), next_position(second_sess.clone()))
+        .await
+        .expect("re-enabling should immediately send the stationary cursor");
+    assert_eq!(pos, (123, 234));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = next_ztm2(second_sess.clone()).await;
+            if frame.keyframe {
+                assert_eq!(frame.cursor_shape, Some(RemoteCursorShape::Pointer));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cursor must be restored on the next keyframe");
+
+    // Toggle off on an already streaming, stationary desktop. An old keyframe
+    // may still be in transit, but a cursor-free replacement must follow.
+    second_sess.rpc(configure(true)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = next_ztm2(second_sess.clone()).await;
+            if frame.keyframe && frame.cursor_shape.is_none() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("hiding the active pointer must refresh the desktop");
 
     // 5. Controlled Host shuts down (`graceful_shutdown`) -> BOTH active Direct UDP
     //    controllers MUST immediately observe `is_peer_host_shutdown() == true` (`0x0202`) in <100ms!

@@ -41,8 +41,8 @@ use zerotwo_mcp::{
 };
 use zerotwo_net::{
     NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession, ZeroTwoEndpoint, discover_lan_peers,
-    discover_local_candidates, is_legacy_builtin_relay_ipv4, parse_mqtt_broker_endpoint,
-    probe_mqtt_broker_rtt_ms,
+    discover_local_candidates, is_legacy_builtin_relay_ipv4, probe_signal_rtt_ms,
+    public_signal_address, validate_signal_endpoint,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorPositionDatagram,
@@ -71,6 +71,7 @@ struct LiveStreamPrefs {
     max_dimension: u32,
     quality: u8,
     codec: LiveMediaCodec,
+    hide_cursor: bool,
 }
 
 impl Default for LiveStreamPrefs {
@@ -81,6 +82,22 @@ impl Default for LiveStreamPrefs {
             max_dimension: 3840,
             quality: 92,
             codec: LiveMediaCodec::H264AnnexB,
+            hide_cursor: false,
+        }
+    }
+}
+
+impl LiveStreamPrefs {
+    fn configure(self) -> RpcRequest {
+        RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: self.monitor_id,
+            fps: self.fps.clamp(1, 60),
+            max_dimension: self.max_dimension.clamp(480, 7680),
+            quality: self.quality.clamp(25, 98),
+            codec: self.codec,
+            prefer_uni_stream: true,
+            hide_cursor: self.hide_cursor,
         }
     }
 }
@@ -507,7 +524,7 @@ impl VirtualMeshSettingsPayload {
             preset: s.preset.clone(),
             custom_broker: s.custom_broker.clone(),
             mesh_key: s.mesh_key.clone(),
-            effective_broker: cfg.broker.clone(),
+            effective_broker: public_signal_address(&cfg.broker).unwrap_or_default(),
             namespace_isolated: cfg.namespace_id().is_some(),
         }
     }
@@ -538,11 +555,13 @@ struct ConnectParams {
     token: Option<String>,
     fingerprint: Option<String>,
     rendezvous: bool,
-    mqtt_broker: Option<String>,
+    signal_endpoint: Option<String>,
     fps: u8,
     max_dimension: u32,
     quality: u8,
     codec: Option<LiveMediaCodec>,
+    #[serde(default)]
+    hide_cursor: bool,
     #[serde(default = "default_true")]
     remember_secret: bool,
     #[serde(default)]
@@ -1217,7 +1236,7 @@ impl ControllerAppState {
         let mesh = self.mesh_settings.lock().clone();
         let opts = HostedAgentOptions {
             permission: *self.hosted_agent_permission.lock(),
-            mqtt_broker: mesh.effective_broker(),
+            signal_endpoint: mesh.effective_broker(),
             mesh_key: mesh.mesh_key,
             ..HostedAgentOptions::default()
         };
@@ -1548,23 +1567,16 @@ async fn set_virtual_mesh_settings(
     custom_broker: String,
     mesh_key: String,
 ) -> Result<VirtualMeshSettingsPayload, String> {
+    if preset == "custom" {
+        validate_signal_endpoint(&custom_broker)
+            .map_err(|e| format!("自定义信令服务器地址格式无效: {e:#}"))?;
+    }
     let next = PersistedMeshSettings {
         preset,
         custom_broker,
         mesh_key,
     }
     .normalized();
-
-    if next.preset == "custom" {
-        if next.custom_broker.is_empty() {
-            return Err(
-                "自定义信令服务器地址为空（如仅需设置私网信令隔离口令，请将上方保持为「国内信令节点」）"
-                    .into(),
-            );
-        }
-        parse_mqtt_broker_endpoint(&next.custom_broker, true)
-            .map_err(|e| format!("自定义信令服务器地址格式无效: {e:#}"))?;
-    }
 
     save_persisted_mesh_settings(&next).map_err(|e| format!("保存 P2P 信令配置失败: {e:#}"))?;
 
@@ -1584,7 +1596,7 @@ async fn set_virtual_mesh_settings(
         state.inner().spawn_client_endpoint_prewarmer();
 
         // Remount local hosted agent asynchronously so clicking Save returns instantaneously (<20ms)
-        // instead of stalling the UI for 6-10s while MQTT TLS/STUN handshakes complete.
+        // instead of stalling the UI for 6-10s while WSS TLS/STUN handshakes complete.
         let st_bg = state.inner().clone();
         let app_bg = app.clone();
         tokio::spawn(async move {
@@ -1620,13 +1632,13 @@ async fn test_virtual_mesh_broker(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| state.mesh_settings.lock().effective_broker());
-    parse_mqtt_broker_endpoint(&target, true)
+    validate_signal_endpoint(&target)
         .map_err(|e| format!("服务器地址格式无效: {e:#}"))?;
-    let rtt_ms = probe_mqtt_broker_rtt_ms(&target, Duration::from_secs(5))
+    let rtt_ms = probe_signal_rtt_ms(&target, Duration::from_secs(5))
         .await
         .map_err(|e| format!("节点测速连接失败: {e:#}"))?;
     Ok(BrokerProbeResultPayload {
-        broker: target,
+        broker: public_signal_address(&target).unwrap_or_default(),
         rtt_ms,
     })
 }
@@ -2143,7 +2155,7 @@ async fn connect_session(
 
     let apply_custom_broker = |ep: &ZeroTwoEndpoint| {
         if let Some(custom_broker) = params
-            .mqtt_broker
+            .signal_endpoint
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2272,13 +2284,15 @@ async fn connect_session(
     };
 
     let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    *state.live_stream_prefs.lock() = LiveStreamPrefs {
+    let prefs = LiveStreamPrefs {
         monitor_id: None,
         fps: params.fps,
         max_dimension: params.max_dimension,
         quality: params.quality,
         codec: preferred_codec,
+        hide_cursor: params.hide_cursor,
     };
+    *state.live_stream_prefs.lock() = prefs;
 
     // Share this live QUIC session with local AI MCP tools via LocalIpcHub!
     hub.set_session(Some(session.clone()));
@@ -2303,17 +2317,7 @@ async fn connect_session(
     // Pass true user stream preferences (`zerotwo-agent`'s per-frame `compute_adaptive_media_policy`
     // dynamically adapts resolution/FPS/quality to live RTT, delivering smooth control on high-RTT
     // external overlays like Tailscale DERP and automatic 4K/60fps/Q96 clarity on low-RTT P2P).
-    let _ = session
-        .rpc(RpcRequest::ConfigureLiveStream {
-            enabled: true,
-            monitor_id: None,
-            fps: params.fps.clamp(1, 60),
-            max_dimension: params.max_dimension.clamp(480, 7680),
-            quality: params.quality.clamp(25, 98),
-            codec: preferred_codec,
-            prefer_uni_stream: true,
-        })
-        .await;
+    let _ = session.rpc(prefs.configure()).await;
 
     // Spawn cancellation-safe continuous background Direct UDP P2P roaming loop (`conn_id`-fenced):
     // - Attempts immediate upgrade at `t = 0`, then `3s` (catching freshly-completed UPnP/NAT-PMP
@@ -2449,17 +2453,7 @@ async fn connect_session(
                         // 2. Restore 100% full sharp user stream preferences & trigger an immediate
                         //    crisp keyframe on the upgraded Direct UDP path!
                         let prefs = *up_state.live_stream_prefs.lock();
-                        let _ = direct_sess
-                            .rpc(RpcRequest::ConfigureLiveStream {
-                                enabled: true,
-                                monitor_id: prefs.monitor_id,
-                                fps: prefs.fps.clamp(1, 60),
-                                max_dimension: prefs.max_dimension.clamp(480, 7680),
-                                quality: prefs.quality.clamp(25, 98),
-                                codec: prefs.codec,
-                                prefer_uni_stream: true,
-                            })
-                            .await;
+                        let _ = direct_sess.rpc(prefs.configure()).await;
                         let _ = direct_sess.rpc(RpcRequest::RequestKeyFrame).await;
 
                         // 3. Gracefully stop media on `old_sess` and drain in-flight input/MCP RPCs
@@ -2477,6 +2471,7 @@ async fn connect_session(
                                         quality: 35,
                                         codec: LiveMediaCodec::Jpeg,
                                         prefer_uni_stream: true,
+                                        hide_cursor: true,
                                     }),
                                 )
                                 .await;
@@ -2958,26 +2953,26 @@ async fn update_stream_quality(
     max_dimension: u32,
     quality: u8,
     codec: Option<LiveMediaCodec>,
+    hide_cursor: bool,
 ) -> Result<(), String> {
-    let chosen_codec = codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    *state.live_stream_prefs.lock() = LiveStreamPrefs {
+    let prefs = LiveStreamPrefs {
         monitor_id,
         fps,
         max_dimension,
         quality,
-        codec: chosen_codec,
+        codec: codec.unwrap_or(LiveMediaCodec::H264AnnexB),
+        hide_cursor,
     };
+    let previous = std::mem::replace(&mut *state.live_stream_prefs.lock(), prefs);
+    if previous.hide_cursor != hide_cursor {
+        let mut inbox = state.media_inbox.lock();
+        inbox.latest_cursor_shape = None;
+        inbox.cursor_dirty = false;
+        inbox.highest_cursor_seq = None;
+    }
     let session = state.current_session()?;
     let _ = session
-        .rpc(RpcRequest::ConfigureLiveStream {
-            enabled: true,
-            monitor_id,
-            fps: fps.clamp(1, 60),
-            max_dimension: max_dimension.clamp(480, 7680),
-            quality: quality.clamp(25, 98),
-            codec: chosen_codec,
-            prefer_uni_stream: true,
-        })
+        .rpc(prefs.configure())
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -3531,7 +3526,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
     let mut ipc_hub: Option<PathBuf> = None;
     let mut no_rendezvous = false;
     let persisted_mesh = load_persisted_mesh_settings();
-    let mut mqtt_broker = persisted_mesh.effective_broker();
+    let mut signal_endpoint = persisted_mesh.effective_broker();
     let mut mesh_key = persisted_mesh.mesh_key;
 
     let mut i = 0;
@@ -3557,8 +3552,8 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
                 ipc_hub = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--mqtt-broker" if i + 1 < args.len() => {
-                mqtt_broker = args[i + 1].clone();
+            "--signal-endpoint" if i + 1 < args.len() => {
+                signal_endpoint = args[i + 1].clone();
                 i += 2;
             }
             "--mesh-key" if i + 1 < args.len() => {
@@ -3575,7 +3570,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let mesh_cfg = VirtualMeshConfig::new(&mqtt_broker, &mesh_key);
+    let mesh_cfg = VirtualMeshConfig::new(&signal_endpoint, &mesh_key);
 
     let backend: Arc<dyn RemoteBackend> = if let Some(hub_path) = ipc_hub {
         Arc::new(LocalIpcBackend::dynamic(hub_path))
@@ -3598,7 +3593,7 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
         ep.set_virtual_mesh_config(mesh_cfg);
         let broker_opt =
-            (!no_rendezvous && ticket.rendezvous_room.is_some()).then_some(mqtt_broker.as_str());
+            (!no_rendezvous && ticket.rendezvous_room.is_some()).then_some(signal_endpoint.as_str());
         let initial_sess = ep
             .connect_ticket_parallel(
                 &ticket,
@@ -3692,11 +3687,12 @@ mod tests {
             token: Some("secret1234567890".into()),
             fingerprint: None,
             rendezvous: true,
-            mqtt_broker: None,
+            signal_endpoint: None,
             fps: 60,
             max_dimension: 1280,
             quality: 72,
             codec: None,
+            hide_cursor: false,
             remember_secret: true,
             timeout_ms: None,
         };
@@ -3726,11 +3722,12 @@ mod tests {
             token: Some("dontsave".into()),
             fingerprint: None,
             rendezvous: true,
-            mqtt_broker: None,
+            signal_endpoint: None,
             fps: 60,
             max_dimension: 1280,
             quality: 72,
             codec: None,
+            hide_cursor: false,
             remember_secret: false,
             timeout_ms: None,
         };

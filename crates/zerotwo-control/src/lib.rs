@@ -1356,6 +1356,7 @@ pub struct MockControlBackend {
     drag_files: Mutex<Vec<std::path::PathBuf>>,
     clipboard: Mutex<String>,
     cursor_shape: Mutex<RemoteCursorShape>,
+    cursor_position: Mutex<Option<(i32, i32)>>,
 }
 
 impl MockControlBackend {
@@ -1378,6 +1379,7 @@ impl MockControlBackend {
 
 impl ControlBackend for MockControlBackend {
     fn move_mouse(&self, logical_x: i32, logical_y: i32) -> Result<()> {
+        *self.cursor_position.lock() = Some((logical_x, logical_y));
         self.ops
             .lock()
             .push(RecordedControlOp::MoveMouse(logical_x, logical_y));
@@ -1553,6 +1555,10 @@ impl ControlBackend for MockControlBackend {
 
     fn query_cursor_shape(&self) -> RemoteCursorShape {
         *self.cursor_shape.lock()
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        *self.cursor_position.lock()
     }
 }
 

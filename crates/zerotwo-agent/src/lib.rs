@@ -134,6 +134,7 @@ struct LiveStreamSpec {
     quality: u8,
     codec: LiveMediaCodec,
     prefer_uni_stream: bool,
+    hide_cursor: bool,
 }
 
 impl Default for LiveStreamSpec {
@@ -146,6 +147,7 @@ impl Default for LiveStreamSpec {
             quality: 90,
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: false,
+            hide_cursor: false,
         }
     }
 }
@@ -493,7 +495,7 @@ impl AgentCore {
                     break;
                 }
                 let spec = *cursor_rx.borrow_and_update();
-                if !spec.enabled || !cursor_auth.load(Ordering::Acquire) {
+                if !spec.enabled || spec.hide_cursor || !cursor_auth.load(Ordering::Acquire) {
                     last_position = None;
                     cursor_last_byte.store(RemoteCursorShape::WIRE_UNSPECIFIED, Ordering::Release);
                     cursor_uni_ready.store(false, Ordering::Release);
@@ -1229,6 +1231,7 @@ impl AgentCore {
                 quality,
                 codec,
                 prefer_uni_stream,
+                hide_cursor,
             } => {
                 let clamped_fps = fps.clamp(1, 60);
                 force_idr_pending.store(true, Ordering::Release);
@@ -1240,6 +1243,7 @@ impl AgentCore {
                     quality: quality.clamp(20, 100),
                     codec,
                     prefer_uni_stream,
+                    hide_cursor,
                 });
                 RpcResponse::LiveStreamConfigured {
                     enabled,
@@ -2172,7 +2176,7 @@ async fn run_overlapped_uni_media_pipeline(
 
     let initial_spec = *rx.borrow();
     let spec_shared = Arc::new(Mutex::new(initial_spec));
-    let latest_raw: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
+    let latest_raw = Arc::new(Mutex::new(None));
     let slot_cvar = Arc::new(Condvar::new());
     let raw_ready_notify = Arc::new(Notify::new());
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -2274,6 +2278,7 @@ async fn run_overlapped_uni_media_pipeline(
                     spec.max_dimension,
                     effective_max_dim.min(cap_limit.load(Ordering::Relaxed)),
                     want_hw_h264,
+                    spec.hide_cursor,
                 ) {
                     if cap_stop.load(Ordering::Acquire) {
                         break;
@@ -2285,8 +2290,8 @@ async fn run_overlapped_uni_media_pipeline(
                         cap_count.fetch_add(1, Ordering::Relaxed);
                         previous_capture = current;
                     }
-                    let superseded = cap_latest.lock().replace(raw_rgba);
-                    if let Some(old_arc) = superseded
+                    let superseded = cap_latest.lock().replace((raw_rgba, spec.hide_cursor));
+                    if let Some((old_arc, _)) = superseded
                         && let Ok(owned) = Arc::try_unwrap(old_arc)
                     {
                         recycle_rgba_buffer(owned.into_raw());
@@ -2458,7 +2463,7 @@ async fn run_overlapped_uni_media_pipeline(
 
             let waited = started.elapsed();
             blocked += waited;
-            let cur_arc = loop {
+            let (cur_arc, captured_hidden) = loop {
                 let notified = enc_ready.notified();
                 if let Some(img) = enc_latest.lock().take() {
                     break img;
@@ -2469,7 +2474,15 @@ async fn run_overlapped_uni_media_pipeline(
                 }
             };
 
-            let spec = *enc_spec.lock();
+            // A capture started before the toggle must not consume the
+            // forced keyframe for the new cursor policy.
+            let (spec, force_idr) = {
+                let current = enc_spec.lock();
+                if captured_hidden != current.hide_cursor {
+                    continue;
+                }
+                (*current, enc_force_idr.swap(false, Ordering::AcqRel))
+            };
             let enc_slot = hw_encoder.clone();
             let prev_slot = enc_prev.clone();
             let ctrl_for_kf = enc_ctrl.clone();
@@ -2484,7 +2497,6 @@ async fn run_overlapped_uni_media_pipeline(
                 );
                 shape
             };
-            let force_idr = enc_force_idr.swap(false, Ordering::AcqRel);
             // Don't send a large JPEG refinement at the temporary size just
             // before the full-resolution keyframe replaces it.
             let settled = enc_limit.load(Ordering::Relaxed) == u32::MAX
@@ -2572,7 +2584,7 @@ async fn run_overlapped_uni_media_pipeline(
                                     h: img_h.min(u16::MAX as u32) as u16,
                                     data: annex_b,
                                 }],
-                                cursor_shape: is_kf.then(&sample_kf_cursor),
+                                cursor_shape: (is_kf && !spec.hide_cursor).then(&sample_kf_cursor),
                             };
                             return Ok(Some(UniEncodeStep {
                                 is_keyframe: is_kf,
@@ -2614,7 +2626,7 @@ async fn run_overlapped_uni_media_pipeline(
                         width: img_w.min(u16::MAX as u32) as u16,
                         height: img_h.min(u16::MAX as u32) as u16,
                         rects: out_rects,
-                        cursor_shape: Some(sample_kf_cursor()),
+                        cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
                     };
                     return Ok(Some(UniEncodeStep {
                         is_keyframe: true,
@@ -2646,7 +2658,7 @@ async fn run_overlapped_uni_media_pipeline(
                             width: img_w.min(u16::MAX as u32) as u16,
                             height: img_h.min(u16::MAX as u32) as u16,
                             rects: out_rects,
-                            cursor_shape: Some(sample_kf_cursor()),
+                            cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
                         };
                         return Ok(Some(UniEncodeStep {
                             is_keyframe: true,
@@ -2762,6 +2774,12 @@ async fn run_overlapped_uni_media_pipeline(
             .await;
 
             let encode_time = encode_start.elapsed();
+            if enc_spec.lock().hide_cursor != spec.hide_cursor {
+                // The new policy requires a fresh keyframe even if this
+                // encode completed after the controller switched modes.
+                enc_force_idr.store(true, Ordering::Release);
+                continue;
+            }
             let since_motion = last_motion_at.elapsed();
             if matches!(&uni_res, Ok(Ok(None))) && since_motion >= Duration::from_millis(350) {
                 enc_limit.store(u32::MAX, Ordering::Relaxed);
@@ -2862,11 +2880,13 @@ async fn run_overlapped_uni_media_pipeline(
                 {
                     break;
                 }
-                *spec_shared.lock() = next_spec;
+                let mut current = spec_shared.lock();
+                *current = next_spec;
                 motion_limit.store(u32::MAX, Ordering::Relaxed);
                 *prev_canvas.lock() = None;
                 idle_streak.store(0, Ordering::Relaxed);
                 media_force_idr.store(true, Ordering::Release);
+                drop(current);
                 slot_cvar.notify_all();
             }
         }
@@ -2939,33 +2959,35 @@ mod tests {
             now_unix_ms()
         ));
 
-        // Default fresh install -> domestic zero-poisoned low-RTT preset (`mqtt.yyzlab.com.cn:1883`) + empty namespace key
         let def = load_mesh_settings_from(&tmp);
-        assert_eq!(def.preset, "cn");
-        assert_eq!(def.effective_broker(), zerotwo_net::CN_PUBLIC_MQTT_BROKER);
+        assert_eq!(def.preset, "builtin");
+        assert_eq!(def.effective_broker(), zerotwo_net::DEFAULT_SIGNAL_ENDPOINT);
         assert!(def.to_virtual_mesh_config().namespace_id().is_none());
 
-        // Legacy poisoned `broker-cn.emqx.io:8883` custom config auto-migrates to `"cn"` domestic node!
-        let legacy_poisoned = PersistedMeshSettings {
-            preset: "custom".into(),
-            custom_broker: "broker-cn.emqx.io:8883".into(),
-            mesh_key: String::new(),
-        };
-        save_mesh_settings_to(&tmp, &legacy_poisoned).expect("save legacy poisoned");
-        let migrated = load_mesh_settings_from(&tmp);
-        assert_eq!(migrated.preset, "cn");
-        assert_eq!(migrated.effective_broker(), zerotwo_net::CN_PUBLIC_MQTT_BROKER);
+        for preset in ["cn", "global", "custom"] {
+            let legacy = PersistedMeshSettings {
+                preset: preset.into(),
+                custom_broker: "legacy.example.com:8883".into(),
+                mesh_key: "team".into(),
+            };
+            std::fs::write(&tmp, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let migrated = load_mesh_settings_from(&tmp);
+            assert_eq!(migrated.preset, "builtin");
+            assert_eq!(migrated.effective_broker(), zerotwo_net::DEFAULT_SIGNAL_ENDPOINT);
+            assert!(migrated.custom_broker.is_empty());
+            assert_eq!(migrated.mesh_key, "team");
+        }
 
         // Custom self-hosted 5ms broker + isolated team namespace key
         let custom = PersistedMeshSettings {
             preset: "custom".into(),
-            custom_broker: "  120.79.88.10:1883  ".into(),
+            custom_broker: "  wss://signal.example.org  ".into(),
             mesh_key: "  studio-team-key  ".into(),
         };
         save_mesh_settings_to(&tmp, &custom).expect("save mesh settings");
         let loaded = load_mesh_settings_from(&tmp);
         assert_eq!(loaded.preset, "custom");
-        assert_eq!(loaded.effective_broker(), "120.79.88.10:1883");
+        assert_eq!(loaded.effective_broker(), "wss://signal.example.org");
         assert_eq!(loaded.mesh_key, "studio-team-key");
         assert!(loaded.to_virtual_mesh_config().namespace_id().is_some());
 

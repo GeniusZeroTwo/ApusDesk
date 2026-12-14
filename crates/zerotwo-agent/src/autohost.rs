@@ -18,10 +18,9 @@ use zerotwo_control::{
     spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    DEFAULT_PUBLIC_MQTT_BROKER, DEFAULT_PUBLIC_STUN_SERVERS, LanAdvertiseConfig,
-    LanDiscoveryResponder, MqttRendezvousTransport, NodeIdentity, PortMapStatus, VirtualMeshConfig,
-    ZeroTwoEndpoint, is_legacy_builtin_relay_ipv4, sanitize_mqtt_broker_endpoint,
-    standby_public_mqtt_broker,
+    DEFAULT_PUBLIC_STUN_SERVERS, LanAdvertiseConfig, LanDiscoveryResponder, NodeIdentity,
+    PortMapStatus, VirtualMeshConfig, ZeroTwoEndpoint, connect_signaling,
+    is_legacy_builtin_relay_ipv4, public_signal_address,
 };
 pub use zerotwo_net::{
     PersistedMeshSettings, legacy_zerotwo_mesh_settings_path, load_mesh_settings_from,
@@ -367,7 +366,7 @@ fn save_local_agent_artifacts_in(
         desc.hostname,
         desc.bound_port,
         if desc.rendezvous_enabled {
-            "已自动开启 (无服务器跨 NAT 打洞)"
+            "已自动开启 (WSS 加密信令)"
         } else {
             "未开启"
         },
@@ -603,7 +602,7 @@ pub struct HostedAgentOptions {
     pub permission: PermissionLevel,
     pub enable_stun: bool,
     pub enable_rendezvous: bool,
-    pub mqtt_broker: String,
+    pub signal_endpoint: String,
     pub mesh_key: String,
     pub enable_lan_discovery: bool,
     pub discovery_port: u16,
@@ -620,11 +619,7 @@ impl Default for HostedAgentOptions {
             permission: PermissionLevel::FullAccess,
             enable_stun: true,
             enable_rendezvous: true,
-            mqtt_broker: if broker.is_empty() {
-                DEFAULT_PUBLIC_MQTT_BROKER.to_string()
-            } else {
-                broker
-            },
+            signal_endpoint: broker,
             mesh_key: mesh.mesh_key,
             enable_lan_discovery: true,
             discovery_port: DEFAULT_LAN_DISCOVERY_PORT,
@@ -673,12 +668,6 @@ impl HostedAgentStatus {
             autostart_enabled: is_autostart_enabled(),
         }
     }
-}
-
-#[derive(Default)]
-struct HostedRendezvousHandles {
-    primary: Option<JoinHandle<()>>,
-    standby: Option<JoinHandle<()>>,
 }
 
 /// Cloneable async refresher handle so GUI commands can re-probe live network candidates and
@@ -764,7 +753,7 @@ pub struct HostedAgentHandle {
     serve_task: JoinHandle<()>,
     hotkey_task: JoinHandle<()>,
     heal_task: JoinHandle<()>,
-    rendezvous_tasks: Arc<Mutex<HostedRendezvousHandles>>,
+    rendezvous_tasks: Arc<Mutex<Option<JoinHandle<()>>>>,
     lan_responder: Option<LanDiscoveryResponder>,
     overlay_proc: Option<HostStatusOverlayProcess>,
     closed: AtomicBool,
@@ -819,7 +808,7 @@ impl HostedAgentHandle {
 
         let bound_port = endpoint.bound_port()?;
         let hostname = detect_hostname();
-        let primary_broker = sanitize_mqtt_broker_endpoint(&opts.mqtt_broker);
+        let primary_broker = opts.signal_endpoint.clone();
         let mesh_cfg = VirtualMeshConfig::new(&primary_broker, &opts.mesh_key);
         endpoint.set_virtual_mesh_config(mesh_cfg);
 
@@ -830,28 +819,27 @@ impl HostedAgentHandle {
         let ticket = endpoint.build_synced_ticket(&hostname, &pairing_token, candidates.clone());
         let encoded_ticket = ticket.encode()?;
 
-        let rendezvous_tasks: Arc<Mutex<HostedRendezvousHandles>> =
-            Arc::new(Mutex::new(HostedRendezvousHandles::default()));
+        let rendezvous_tasks = Arc::new(Mutex::new(None));
         let mut rendezvous_active = false;
         if opts.enable_rendezvous {
-            match MqttRendezvousTransport::connect(&primary_broker, true).await {
-                Ok(mqtt) => {
+            match connect_signaling(&primary_broker, endpoint.identity(), None) {
+                Ok(transport) => {
                     if let Ok(rv_handle) = endpoint
-                        .spawn_rendezvous_responder(mqtt, hostname.clone(), opts.enable_stun)
+                        .spawn_rendezvous_responder(transport, hostname.clone(), opts.enable_stun)
                         .await
                     {
-                        rendezvous_tasks.lock().primary = Some(rv_handle);
+                        *rendezvous_tasks.lock() = Some(rv_handle);
                         rendezvous_active = true;
                         tracing::info!(
                             "Integrated serverless X25519 rendezvous active on {} (room {})",
-                            primary_broker,
+                            public_signal_address(&primary_broker).unwrap_or_default(),
                             identity.rendezvous_room
                         );
                     }
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "Serverless MQTT rendezvous unavailable (direct/LAN still active): {e:#}"
+                        "Rendezvous unavailable (direct/LAN still active): {e:#}"
                     );
                 }
             }
@@ -927,7 +915,6 @@ impl HostedAgentHandle {
         let heal_policy = policy_arc.clone();
         let heal_opts = opts.clone();
         let heal_primary_broker = primary_broker;
-        let heal_standby_broker = standby_public_mqtt_broker(&heal_primary_broker).map(str::to_string);
         let heal_host = detect_hostname();
         let heal_rv_tasks = rendezvous_tasks.clone();
         let heal_cfg_dir = cfg_dir.clone();
@@ -979,39 +966,9 @@ impl HostedAgentHandle {
 
             let mut primary_mounted =
                 !heal_opts.enable_rendezvous || heal_desc.lock().rendezvous_enabled;
-            let mut standby_mounted =
-                !heal_opts.enable_rendezvous || heal_standby_broker.is_none();
-
-            // Mount dual-active standby public signaling responder in the background immediately
-            // so app startup only waits on the ~68ms domestic primary broker!
-            if !standby_mounted
-                && let Some(ref sb) = heal_standby_broker
-                && let Ok(mqtt) = MqttRendezvousTransport::connect(sb, true).await
-                && let Ok(rv_handle) = heal_ep
-                    .spawn_rendezvous_responder(mqtt, heal_host.clone(), heal_opts.enable_stun)
-                    .await
-            {
-                if let Some(old) = heal_rv_tasks.lock().standby.replace(rv_handle) {
-                    old.abort();
-                }
-                standby_mounted = true;
-                if !primary_mounted
-                    && let Ok((fresh_cands, fresh_stun)) =
-                        heal_ep.gather_candidates(heal_opts.enable_stun, None).await
-                {
-                    refresh_descriptor(
-                        &heal_ep,
-                        &heal_desc,
-                        &heal_opts,
-                        Some(true),
-                        fresh_cands,
-                        fresh_stun,
-                    );
-                }
-            }
 
             loop {
-                let need_signaling_heal = !primary_mounted || !standby_mounted;
+                let need_signaling_heal = !primary_mounted;
 
                 tokio::select! {
                     pm_changed = async {
@@ -1050,37 +1007,20 @@ impl HostedAgentHandle {
                         heal_ep.trigger_port_map_refresh();
                         let mut changed = false;
                         if !primary_mounted
-                            && let Ok(mqtt) =
-                                MqttRendezvousTransport::connect(&heal_primary_broker, true).await
+                            && let Ok(transport) =
+                                connect_signaling(&heal_primary_broker, heal_ep.identity(), None)
                             && let Ok(rv_handle) = heal_ep
                                 .spawn_rendezvous_responder(
-                                    mqtt,
+                                    transport,
                                     heal_host.clone(),
                                     heal_opts.enable_stun,
                                 )
                                 .await
                         {
-                            if let Some(old) = heal_rv_tasks.lock().primary.replace(rv_handle) {
+                            if let Some(old) = heal_rv_tasks.lock().replace(rv_handle) {
                                 old.abort();
                             }
                             primary_mounted = true;
-                            changed = true;
-                        }
-                        if !standby_mounted
-                            && let Some(ref sb) = heal_standby_broker
-                            && let Ok(mqtt) = MqttRendezvousTransport::connect(sb, true).await
-                            && let Ok(rv_handle) = heal_ep
-                                .spawn_rendezvous_responder(
-                                    mqtt,
-                                    heal_host.clone(),
-                                    heal_opts.enable_stun,
-                                )
-                                .await
-                        {
-                            if let Some(old) = heal_rv_tasks.lock().standby.replace(rv_handle) {
-                                old.abort();
-                            }
-                            standby_mounted = true;
                             changed = true;
                         }
                         if changed
@@ -1091,7 +1031,7 @@ impl HostedAgentHandle {
                                 &heal_ep,
                                 &heal_desc,
                                 &heal_opts,
-                                Some(primary_mounted || standby_mounted),
+                                Some(primary_mounted),
                                 fresh_cands,
                                 fresh_stun,
                             );
@@ -1300,10 +1240,7 @@ impl HostedAgentHandle {
         self.serve_task.abort();
         {
             let mut rvs = self.rendezvous_tasks.lock();
-            if let Some(rv) = rvs.primary.take() {
-                rv.abort();
-            }
-            if let Some(rv) = rvs.standby.take() {
+            if let Some(rv) = rvs.take() {
                 rv.abort();
             }
         }
@@ -1337,14 +1274,8 @@ impl HostedAgentHandle {
         self.heal_task.abort();
         self.hotkey_task.abort();
         self.serve_task.abort();
-        let (rv_primary, rv_standby) = {
-            let mut rvs = self.rendezvous_tasks.lock();
-            (rvs.primary.take(), rvs.standby.take())
-        };
+        let rv_primary = self.rendezvous_tasks.lock().take();
         if let Some(ref rv) = rv_primary {
-            rv.abort();
-        }
-        if let Some(ref rv) = rv_standby {
             rv.abort();
         }
         if let Some(resp) = self.lan_responder.take() {
@@ -1355,14 +1286,11 @@ impl HostedAgentHandle {
             QUIC_CLOSE_REASON_HOST_SHUTDOWN,
         );
         self.core.graceful_shutdown().await;
-        // Await aborted tasks that held `ZeroTwoEndpoint` / `MqttRendezvousTransport` clones so
+        // Await aborted tasks that held `ZeroTwoEndpoint` / `RendezvousTransport` clones so
         // the old signaling client disconnects and UDP socket references drop before returning.
         let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.heal_task).await;
         let _ = tokio::time::timeout(Duration::from_millis(200), &mut self.serve_task).await;
         if let Some(rv) = rv_primary {
-            let _ = tokio::time::timeout(Duration::from_millis(200), rv).await;
-        }
-        if let Some(rv) = rv_standby {
             let _ = tokio::time::timeout(Duration::from_millis(200), rv).await;
         }
         let weak_sock = Arc::downgrade(self.endpoint.punch_socket());
@@ -1485,21 +1413,17 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&tmp_dir);
 
-        // Pick a free UDP port and reserve a closed TCP port for offline MQTT responder startup
+        // An unsupported legacy endpoint must not prevent local hosting.
         let probe_udp = std::net::UdpSocket::bind("0.0.0.0:0").expect("pick free udp port");
         let target_port = probe_udp.local_addr().unwrap().port();
         drop(probe_udp);
-
-        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_broker = format!("tcp://{}", dead_tcp.local_addr().unwrap());
-        drop(dead_tcp);
 
         let opts = HostedAgentOptions {
             port: target_port,
             permission: PermissionLevel::ObserveOnly,
             enable_stun: false,
             enable_rendezvous: true,
-            mqtt_broker: dead_broker.clone(),
+            signal_endpoint: "legacy.example.com:1883".into(),
             mesh_key: "room-a".to_string(),
             enable_lan_discovery: false,
             discovery_port: 0,
@@ -1513,10 +1437,7 @@ mod tests {
             .expect("first start_or_attach");
         assert_eq!(st1.mode, "integrated");
         let handle1 = handle1.expect("first host must bind integrated handle");
-        assert!(
-            handle1.rendezvous_tasks.lock().primary.is_some(),
-            "primary rendezvous_task handle must be tracked so shutdown aborts it"
-        );
+        assert!(!st1.descriptor.as_ref().unwrap().rendezvous_enabled);
 
         // 2. Shut down and IMMEDIATELY restart on the exact same UDP port (simulates clicking
         //    "保存并应用信令配置" or toggling "允许控制本机" OFF -> ON!)
@@ -1591,7 +1512,7 @@ mod tests {
             permission: PermissionLevel::FullAccess,
             enable_stun: false,
             enable_rendezvous: false,
-            mqtt_broker: DEFAULT_PUBLIC_MQTT_BROKER.to_string(),
+            signal_endpoint: zerotwo_net::DEFAULT_SIGNAL_ENDPOINT.to_string(),
             mesh_key: String::new(),
             enable_lan_discovery: false,
             discovery_port: 0,

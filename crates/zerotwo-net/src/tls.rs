@@ -16,6 +16,7 @@ use quinn::rustls::{
     server::danger::{ClientCertVerified, ClientCertVerifier},
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -49,6 +50,7 @@ pub struct NodeIdentity {
     pub x25519_secret: [u8; 32],
     pub x25519_pubkey: [u8; 32],
     pub rendezvous_room: String,
+    pub(crate) signal_key: Arc<Ed25519KeyPair>,
 }
 
 impl std::fmt::Debug for NodeIdentity {
@@ -110,15 +112,15 @@ impl NodeIdentity {
         let secret = X25519StaticSecret::from(x25519_secret);
         let pubkey = X25519PublicKey::from(&secret).to_bytes();
 
-        let mut room_hasher = Sha256::new();
-        room_hasher.update(b"zerotwo-rv-room-v1:");
-        room_hasher.update(pubkey);
-        let room_full = room_hasher.finalize();
-        let mut rendezvous_room = String::with_capacity(24);
-        for b in &room_full[..12] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut rendezvous_room, "{b:02x}");
-        }
+        // Derive a separate signing seed, stable across upgrades without a
+        // second identity file. Only the signing public key goes to the Worker.
+        let seed = Sha256::new()
+            .chain_update(b"apusdesk-signal-device-v2:")
+            .chain_update(x25519_secret)
+            .finalize();
+        let signal_key =
+            Arc::new(Ed25519KeyPair::from_seed_unchecked(&seed).expect("32-byte seed"));
+        let rendezvous_room = sha256_hex(signal_key.public_key().as_ref())[..24].to_owned();
 
         Self {
             cert_der,
@@ -127,6 +129,7 @@ impl NodeIdentity {
             x25519_secret,
             x25519_pubkey: pubkey,
             rendezvous_room,
+            signal_key,
         }
     }
 

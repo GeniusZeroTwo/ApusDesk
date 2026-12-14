@@ -14,7 +14,7 @@ pub trait DesktopStream {
 pub struct LiveCapture {
     source: Arc<dyn ScreenCapturer>,
     stream: Option<Box<dyn DesktopStream>>,
-    settings: Option<(Option<u32>, u8, u32)>,
+    settings: Option<(Option<u32>, u8, u32, bool)>,
     retry_at: Option<Instant>,
     last: Option<Arc<RgbaImage>>,
     last_size: (u32, bool),
@@ -41,18 +41,25 @@ impl LiveCapture {
         requested_max: u32,
         effective_max: u32,
         even: bool,
+        hide_cursor: bool,
     ) -> Result<Arc<RgbaImage>> {
         // Do not restart native capture when the transport crosses an RTT
         // threshold. The final resize always uses the current network budget.
-        let settings = (monitor_id, fps, requested_max);
+        // Some DXGI drivers composite the pointer into the desktop texture.
+        // BitBlt captures desktop pixels without drawing the system pointer.
+        // ScreenCaptureKit already excludes it in both modes.
+        let snapshot_only = cfg!(target_os = "windows") && hide_cursor;
+        let settings = (monitor_id, fps, requested_max, snapshot_only);
         if self.settings != Some(settings) || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.stream = None;
             self.last = None;
             self.settings = Some(settings);
             self.retry_at = None;
-            match self.source.open_stream(monitor_id, fps, requested_max) {
-                Ok(stream) => self.stream = stream,
-                Err(_) => self.retry_at = Some(Instant::now() + Duration::from_secs(10)),
+            if !snapshot_only {
+                match self.source.open_stream(monitor_id, fps, requested_max) {
+                    Ok(stream) => self.stream = stream,
+                    Err(_) => self.retry_at = Some(Instant::now() + Duration::from_secs(10)),
+                }
             }
         }
 
@@ -210,7 +217,7 @@ mod tests {
     #[test]
     fn reuses_idle_pixels_recovers_access_loss_and_reopens_on_display_change() {
         let mut live = LiveCapture::new(Arc::new(Display));
-        let mut next = |id| live.capture(Some(id), 60, 1920, 480, true).unwrap();
+        let mut next = |id| live.capture(Some(id), 60, 1920, 480, true, false).unwrap();
         let first = next(1);
         assert_eq!(first.dimensions(), (480, 270));
         assert!(Arc::ptr_eq(&first, &next(1)));

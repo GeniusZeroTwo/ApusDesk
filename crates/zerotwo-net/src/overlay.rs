@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use zerotwo_proto::{CandidateAddr, CandidateKind, OverlayProvider};
 
-/// User-facing error returned when dialing a removed v0.6 built-in `100.126.x.y` MQTT relay address.
+/// User-facing error returned when dialing a removed v0.6 built-in `100.126.x.y` relay address.
 pub const LEGACY_BUILTIN_RELAY_REMOVED_MSG: &str = "v0.7.0 已移除内置 100.126.x.y 公共中转，请改用对方局域网 IP、Tailscale/EasyTier 虚拟网 IP、IPv6 或免输连接码 (ad1_...) 进行高速直连";
 
 /// Returns `true` if `ip` belongs to the removed v0.6 built-in userspace Virtual IPv4 relay subnet (`100.126.0.0/16`).
