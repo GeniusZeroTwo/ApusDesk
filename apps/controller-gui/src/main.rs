@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, Manager, State,
+    AppHandle, Emitter, Manager, State, Theme,
     ipc::Response as IpcBinaryResponse,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    window::Color,
 };
 use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
@@ -475,6 +476,7 @@ struct ControllerAppState {
     explicit_quit: AtomicBool,
     shutting_down: AtomicBool,
     window_restore_complete: AtomicBool,
+    theme: Mutex<Option<Theme>>,
     saved_window_size: Mutex<Option<(u32, u32)>>,
     saved_window_maximized: AtomicBool,
     window_resize_save_seq: Arc<AtomicU64>,
@@ -850,8 +852,22 @@ fn default_close_to_taskbar() -> bool {
     cfg!(target_os = "windows")
 }
 
+// A missing field (older installations) defaults to light. Explicit null follows the OS.
+fn default_theme() -> Option<Theme> {
+    Some(Theme::Light)
+}
+
+fn theme_background(theme: Theme) -> Color {
+    match theme {
+        Theme::Dark => Color(11, 15, 23, 255),
+        _ => Color(243, 246, 251, 255),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedAppSettings {
+    #[serde(default = "default_theme")]
+    theme: Option<Theme>,
     #[serde(default = "default_true")]
     hosted_agent_enabled: bool,
     #[serde(default = "default_permission_level")]
@@ -913,6 +929,7 @@ fn default_mcp_guard_mode() -> McpControllerGuardMode {
 impl Default for PersistedAppSettings {
     fn default() -> Self {
         Self {
+            theme: default_theme(),
             hosted_agent_enabled: true,
             hosted_agent_permission: default_permission_level(),
             close_to_taskbar: default_close_to_taskbar(),
@@ -1022,6 +1039,7 @@ impl ControllerAppState {
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             window_restore_complete: AtomicBool::new(false),
+            theme: Mutex::new(saved.theme),
             saved_window_size: Mutex::new(sanitize_saved_window_size(
                 saved.window_width,
                 saved.window_height,
@@ -1038,6 +1056,7 @@ impl ControllerAppState {
     fn persist_app_settings(&self) {
         let win_size = *self.saved_window_size.lock();
         let snapshot = PersistedAppSettings {
+            theme: *self.theme.lock(),
             hosted_agent_enabled: self.hosted_agent_desired_enabled.load(Ordering::Acquire),
             hosted_agent_permission: *self.hosted_agent_permission.lock(),
             close_to_taskbar: self.close_to_taskbar.load(Ordering::Acquire),
@@ -1409,6 +1428,33 @@ fn get_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+fn sync_theme_background(window: &tauri::WebviewWindow, theme: Option<Theme>) -> Theme {
+    let resolved = theme.unwrap_or_else(|| window.theme().unwrap_or(Theme::Light));
+    let _ = window.set_background_color(Some(theme_background(resolved)));
+    resolved
+}
+
+#[tauri::command]
+fn get_app_theme(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<ControllerAppState>>,
+) -> (Option<Theme>, Theme) {
+    let theme = *state.theme.lock();
+    (theme, sync_theme_background(&window, theme))
+}
+
+#[tauri::command]
+fn set_app_theme(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<ControllerAppState>>,
+    theme: Option<Theme>,
+) -> Result<Theme, String> {
+    window.set_theme(theme).map_err(|e| e.to_string())?;
+    *state.theme.lock() = theme;
+    state.persist_app_settings();
+    Ok(sync_theme_background(&window, theme))
+}
+
 #[tauri::command]
 async fn set_hosted_credential_mode(
     state: State<'_, Arc<ControllerAppState>>,
@@ -1727,6 +1773,12 @@ fn spawn_gui_session_workers(
         let mut next_expected_id: Option<u32> = None;
         let mut reorder_buf: BTreeMap<u32, UniMediaFrame> = BTreeMap::new();
         let mut reorder_deadline: Option<tokio::time::Instant> = None;
+        let request_refresh = || {
+            let session = uni_sess.clone();
+            tokio::spawn(async move {
+                let _ = session.rpc(RpcRequest::RequestKeyFrame).await;
+            });
+        };
 
         let enqueue_uni_frame =
             |frame: UniMediaFrame, app_h: &AppHandle, sess: &ZeroTwoClientSession, rtt_ms: u64| {
@@ -1750,31 +1802,18 @@ fn spawn_gui_session_workers(
                 reorder_deadline = None;
                 rx.recv().await
             } else {
-                // Guarantee buffered out-of-order frames (such as the final Q96 stationary sharpen
-                // pass after motion stops) never sit trapped behind a reset/skipped stream >40ms,
-                // using a fixed wall-clock deadline so 16ms `cursor_only` frames never starve it!
+                // Request recovery on a fixed deadline so cursor updates cannot
+                // starve a missing desktop frame. Keep accepting late references.
                 let deadline = *reorder_deadline
                     .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(40));
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(item) => item,
                     Err(_) => {
-                        reorder_deadline = None;
-                        if let Some(oldest) = oldest_reorder_frame_id(&reorder_buf) {
-                            next_expected_id = Some(oldest);
-                            let rtt_ms = uni_sess.rtt().as_millis() as u64;
-                            while let Some(exp) = next_expected_id {
-                                if let Some(ready) = reorder_buf.remove(&exp) {
-                                    enqueue_uni_frame(ready, &uni_app, &uni_sess, rtt_ms);
-                                    next_expected_id = Some(exp.wrapping_add(1));
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        if !reorder_buf.is_empty() {
-                            reorder_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_millis(40));
-                        }
+                        // Never skip a missing reference: a later patch may
+                        // cover a completely different part of the desktop.
+                        request_refresh();
+                        reorder_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(500));
                         continue;
                     }
                 }
@@ -1787,25 +1826,26 @@ fn spawn_gui_session_workers(
                 enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
                 continue;
             }
+            // Independent streams can finish out of order. A late full-screen
+            // JPEG must not erase a newer canvas or rewind the expected ID.
+            if next_expected_id
+                .is_some_and(|exp| seq_is_older_or_equal(frame.frame_id, exp.wrapping_sub(1)))
+            {
+                continue;
+            }
             if frame.keyframe {
                 let kf_id = frame.frame_id;
                 reorder_buf.retain(|&fid, _| seq_is_newer(fid, kf_id));
+                reorder_deadline = None;
                 enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
                 next_expected_id = Some(kf_id.wrapping_add(1));
-            } else if let Some(exp) = next_expected_id {
-                if seq_is_older_or_equal(frame.frame_id, exp.wrapping_sub(1)) {
+            } else {
+                reorder_buf.insert(frame.frame_id, frame);
+                if reorder_buf.len() > 8 && oldest_reorder_frame_id(&reorder_buf) != next_expected_id {
+                    reorder_buf.clear();
+                    request_refresh();
                     continue;
                 }
-                reorder_buf.insert(frame.frame_id, frame);
-                if reorder_buf.len() > 6
-                    && let Some(oldest) = oldest_reorder_frame_id(&reorder_buf)
-                {
-                    next_expected_id = Some(oldest);
-                }
-            } else {
-                let fid = frame.frame_id;
-                enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
-                next_expected_id = Some(fid.wrapping_add(1));
             }
 
             while let Some(exp) = next_expected_id {
@@ -3278,11 +3318,18 @@ fn main() {
     }
 
     let shared_state = Arc::new(ControllerAppState::new());
+    let mut context = tauri::generate_context!();
+    if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+        main.theme = *shared_state.theme.lock();
+        main.background_color = main.theme.map(theme_background);
+    }
 
     let app = tauri::Builder::default()
         .manage(shared_state)
         .invoke_handler(tauri::generate_handler![
             get_app_version,
+            get_app_theme,
+            set_app_theme,
             get_hosted_agent_info,
             set_hosted_agent_enabled,
             set_hosted_agent_permission,
@@ -3332,6 +3379,11 @@ fn main() {
             set_remote_session_menu_mode,
         ])
         .on_window_event(|window, event| match event {
+            tauri::WindowEvent::ThemeChanged(theme) => {
+                if let Some(win) = window.get_webview_window("main") {
+                    let _ = win.set_background_color(Some(theme_background(*theme)));
+                }
+            }
             tauri::WindowEvent::Resized(phys_size) => {
                 if window.label() != "main" || phys_size.width == 0 || phys_size.height == 0 {
                     return;
@@ -3409,7 +3461,7 @@ fn main() {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building ApusDesk Tauri GUI");
 
     app.run(|app_handle, event| match event {
@@ -4062,6 +4114,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let initial = PersistedAppSettings {
+            theme: Some(Theme::Dark),
             hosted_agent_enabled: false,
             hosted_agent_permission: PermissionLevel::ControlInput,
             close_to_taskbar: false,
@@ -4075,6 +4128,11 @@ mod tests {
         save_app_settings_to(&path, &initial).expect("save app settings");
         let loaded = load_app_settings_from(&path);
         assert_eq!(loaded, initial);
+
+        let legacy: PersistedAppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.theme, Some(Theme::Light));
+        let system: PersistedAppSettings = serde_json::from_str(r#"{"theme":null}"#).unwrap();
+        assert_eq!(system.theme, None);
 
         // Tiny / minimized 0x0 sizes are rejected cleanly
         assert_eq!(sanitize_saved_window_size(Some(0), Some(0)), None);

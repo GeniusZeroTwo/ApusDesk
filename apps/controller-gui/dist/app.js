@@ -154,6 +154,7 @@
     monitors: [],
     monitor: { id: 0, logical_x: 0, logical_y: 0, logical_width: 1440, logical_height: 900 },
     framesThisSec: 0,
+    motionFramesThisSec: 0,
     latestRttMs: null,
     latestCodecLabel: "",
     aiTarget: null,
@@ -450,6 +451,16 @@
             const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
             const physW = Math.round(desiredCssW * dpr);
             const physH = Math.round(desiredCssH * dpr);
+            // Keep the source texture at full resolution for zooming and
+            // patches, but don't shade a 4K backbuffer for a small window.
+            if (physW < srcW * 0.9 && physH < srcH * 0.9) {
+              const scale = Math.max(physW / srcW, physH / srcH);
+              return {
+                outW: Math.max(1, Math.round(srcW * scale)),
+                outH: Math.max(1, Math.round(srcH * scale)),
+                upscaling: false,
+              };
+            }
             if (physW <= srcW * 1.04 && physH <= srcH * 1.04) {
               return { outW: srcW, outH: srcH, upscaling: false };
             }
@@ -1631,7 +1642,14 @@
     }
   }
 
+  let pendingVideoFrame = null;
+  let videoPaint = null;
+
   function closeHardwareDecoder() {
+    if (videoPaint !== null) cancelAnimationFrame(videoPaint);
+    videoPaint = null;
+    pendingVideoFrame?.close();
+    pendingVideoFrame = null;
     if (state.hwDecoder) {
       try {
         if (state.hwDecoder.state !== "closed") {
@@ -2468,23 +2486,33 @@
       return null;
     }
     try {
-      if (state.hwDecoder && state.hwDecoder.state !== "closed") {
-        state.hwDecoder.close();
-      }
+      closeHardwareDecoder();
       state.hwDecoder = new VideoDecoder({
         output: (videoFrame) => {
           state.hwConsecutiveErrors = 0;
-          state.framesThisSec++;
-          state.hasRenderedFrame = true;
-          const vw = videoFrame.displayWidth;
-          const vh = videoFrame.displayHeight;
-          const resized = desktopPresenter.presentFull(vw, vh, videoFrame);
-          if (resized) {
-            overlayCanvas.width = vw;
-            overlayCanvas.height = vh;
-            applyViewModeLayout(false);
-          }
-          videoFrame.close();
+          // Decode every reference, but upload only the freshest output per
+          // display refresh when QUIC delivers several frames together.
+          pendingVideoFrame?.close();
+          pendingVideoFrame = videoFrame;
+          if (videoPaint !== null) return;
+          videoPaint = requestAnimationFrame(() => {
+            videoPaint = null;
+            const frame = pendingVideoFrame;
+            pendingVideoFrame = null;
+            try {
+              const vw = frame.displayWidth;
+              const vh = frame.displayHeight;
+              if (desktopPresenter.presentFull(vw, vh, frame)) {
+                overlayCanvas.width = vw;
+                overlayCanvas.height = vh;
+                applyViewModeLayout(false);
+              }
+              state.framesThisSec++;
+              state.hasRenderedFrame = true;
+            } finally {
+              frame.close();
+            }
+          });
         },
         error: (e) => {
           console.warn("WebCodecs VideoDecoder error:", e);
@@ -2640,6 +2668,7 @@
               data: annexB,
             })
           );
+          state.motionFramesThisSec++;
           state.h264AwaitingKeyframe = false;
           state.lastH264FrameId = frameId;
           state.lastRenderedFrameId = frameId;
@@ -2652,6 +2681,7 @@
       }
 
       // 2. Parallel Native Worker JPEG / WebP Dirty-Rect Upload Path (already Rust-side coalesced & occlusion-culled)
+      if (state.hwDecoder) closeHardwareDecoder();
       state.latestCodecLabel = codecByte === 1 ? "WebP" : "JPEG";
       if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) {
         continue;
@@ -2693,7 +2723,10 @@
       }
       state.lastRenderedFrameId = frameId;
       state.hasRenderedFrame = true;
-      state.framesThisSec += stationarySharpen ? 0 : motionCount;
+      if (!stationarySharpen) {
+        state.motionFramesThisSec += motionCount;
+        state.framesThisSec++;
+      }
     }
   }
 
@@ -2955,10 +2988,17 @@
     }
   }, 500);
 
+  let fpsSampleAt = performance.now();
   setInterval(() => {
-    const count = state.framesThisSec;
+    const now = performance.now();
+    const seconds = (now - fpsSampleAt) / 1000;
+    fpsSampleAt = now;
+    const count = Math.round(state.framesThisSec / seconds);
+    const received = Math.round(state.motionFramesThisSec / seconds);
     state.framesThisSec = 0;
+    state.motionFramesThisSec = 0;
     if (document.hidden || !state.connected) return;
+    el("fps-metric").title = `目标 ${el("fps-select").value} FPS · 送入渲染 ${received} FPS · 绘制 ${count} FPS`;
     const fpsText =
       count > 0
         ? `${count} FPS`
@@ -3466,7 +3506,7 @@
       el("self-perm-select").value = info.permission;
     }
     if (info.app_version && el("app-version-label")) {
-      el("app-version-label").textContent = `ApusDesk v${info.app_version}`;
+      el("app-version-label").textContent = `v${info.app_version}`;
     }
     const credMode = info.credential_mode === "fixed" ? "fixed" : "daily";
     if (el("self-cred-mode-select")) {
@@ -3727,7 +3767,7 @@
   invoke("get_app_version")
     .then((ver) => {
       if (ver && el("app-version-label")) {
-        el("app-version-label").textContent = `ApusDesk v${ver}`;
+        el("app-version-label").textContent = `v${ver}`;
       }
     })
     .catch(() => {});
@@ -3767,7 +3807,7 @@
     if (pill) {
       const nsTag = cfg.namespace_isolated ? " · 信令已隔离" : "";
       pill.textContent = `${cfg.effective_broker || MESH_PRESET_BROKERS.cn}${nsTag}`;
-      pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--cyan)";
+      pill.style.color = cfg.namespace_isolated ? "var(--ok)" : "var(--accent)";
     }
     const homeHint = el("home-mesh-hint");
     if (homeHint) {

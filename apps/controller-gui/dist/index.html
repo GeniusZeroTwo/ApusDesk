@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ApusDesk — 远程桌面控制</title>
   <link rel="icon" type="image/png" href="logo.png" />
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -36,7 +37,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <div id="app-version-label" class="nav-version-tag">ApusDesk v0.7.6</div>
+        <div id="app-version-label" class="nav-version-tag">v0.7.7</div>
       </div>
     </nav>
 
@@ -193,6 +194,16 @@
 
       <!-- 页面 2：画面与安全设置 -->
       <div id="nav-page-settings" class="nav-page hidden">
+        <section class="settings-card">
+          <div class="form-row theme-row">
+            <label class="form-title" for="theme-select">界面主题</label>
+            <select id="theme-select" disabled>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+              <option value="system">跟随系统</option>
+            </select>
+          </div>
+        </section>
         <section class="settings-card">
           <h2>本机被控安全策略</h2>
           <div class="form-row">

@@ -4,6 +4,10 @@
 
 #[cfg(target_os = "macos")]
 pub mod h264_macos;
+mod live;
+pub use live::{DesktopStream, LiveCapture};
+#[cfg(target_os = "windows")]
+mod win_dxgi;
 pub mod win_fast_gdi;
 
 use std::collections::HashMap;
@@ -142,6 +146,15 @@ pub struct CapturedFrame {
 pub trait ScreenCapturer: Send + Sync + 'static {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>>;
     fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)>;
+    /// Open a per-session change-driven source on the capture thread, if supported.
+    fn open_stream(
+        &self,
+        _monitor_id: Option<u32>,
+        _fps: u8,
+        _max_dimension: u32,
+    ) -> Result<Option<Box<dyn DesktopStream>>> {
+        Ok(None)
+    }
 }
 
 /// Production cross-platform screen capturer powered by `xcap` (`CoreGraphics`/`ScreenCaptureKit` on macOS, `DXGI`/`GDI` on Windows).
@@ -211,6 +224,25 @@ impl NativeScreenCapturer {
 }
 
 impl ScreenCapturer for NativeScreenCapturer {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn open_stream(
+        &self,
+        monitor_id: Option<u32>,
+        fps: u8,
+        max_dimension: u32,
+    ) -> Result<Option<Box<dyn DesktopStream>>> {
+        let monitors = xcap::Monitor::all()?;
+        let target = match monitor_id {
+            Some(id) => monitors.iter().find(|m| m.id().ok() == Some(id)),
+            None => monitors
+                .iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .or_else(|| monitors.first()),
+        }
+        .context("live capture display unavailable")?;
+        live::open_native(target, fps, max_dimension).map(Some)
+    }
+
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
         let monitors = xcap::Monitor::all().context("xcap::Monitor::all() failed")?;
         Ok(self.refresh_cached_infos(&monitors))
@@ -448,6 +480,10 @@ impl CaptureService {
         self.capturer.list_monitors()
     }
 
+    pub fn live_capture(&self) -> LiveCapture {
+        LiveCapture::new(self.capturer.clone())
+    }
+
     /// Capture and resize a raw RGBA frame without encoding (optionally rounding to even dimensions for H.264 4:2:0).
     pub fn capture_raw_resized(
         &self,
@@ -456,8 +492,20 @@ impl CaptureService {
         fast_downscale: bool,
         even_dimensions: bool,
     ) -> Result<(MonitorInfo, RgbaImage)> {
-        let max_dim = max_dimension.clamp(128, 7680);
         let (monitor, raw_rgba) = self.capturer.capture_raw(monitor_id)?;
+        Ok((
+            monitor,
+            Self::resize_raw(raw_rgba, max_dimension, fast_downscale, even_dimensions),
+        ))
+    }
+
+    fn resize_raw(
+        raw_rgba: RgbaImage,
+        max_dimension: u32,
+        fast_downscale: bool,
+        even_dimensions: bool,
+    ) -> RgbaImage {
+        let max_dim = max_dimension.clamp(128, 7680);
         let (orig_w, orig_h) = raw_rgba.dimensions();
 
         let (mut target_w, mut target_h) = if orig_w > max_dim || orig_h > max_dim {
@@ -475,7 +523,7 @@ impl CaptureService {
             target_h = (target_h & !1).max(64);
         }
 
-        let resized_rgba = if target_w != orig_w || target_h != orig_h {
+        if target_w != orig_w || target_h != orig_h {
             let out = if fast_downscale {
                 image::imageops::resize(&raw_rgba, target_w, target_h, FilterType::Nearest)
             } else {
@@ -485,8 +533,7 @@ impl CaptureService {
             out
         } else {
             raw_rgba
-        };
-        Ok((monitor, resized_rgba))
+        }
     }
 
     /// Capture a screenshot for AI MCP vision (`update_ai_dpi_mapper = true`) or human live desktop preview (`false`).

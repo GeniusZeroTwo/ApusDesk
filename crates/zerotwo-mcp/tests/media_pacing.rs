@@ -1,0 +1,169 @@
+//! Repeatable host-to-receiver benchmark. No display, input injection or external network needed.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::net::UdpSocket;
+use zerotwo_agent::{AgentConfig, AgentCore};
+use zerotwo_capture::{
+    CaptureService, DpiMapper, RgbaImage, ScreenCapturer, SyntheticScreenCapturer,
+};
+use zerotwo_control::{KillSwitch, MockControlBackend};
+use zerotwo_net::{NodeIdentity, ZeroTwoEndpoint};
+use zerotwo_proto::{LiveMediaCodec, MonitorInfo, PermissionLevel, RpcRequest, UniMediaFrame};
+
+struct MovingDesktop(AtomicU8);
+
+impl ScreenCapturer for MovingDesktop {
+    fn list_monitors(&self) -> anyhow::Result<Vec<MonitorInfo>> {
+        SyntheticScreenCapturer::retina_single_display().list_monitors()
+    }
+
+    fn capture_raw(&self, _: Option<u32>) -> anyhow::Result<(MonitorInfo, RgbaImage)> {
+        let mut image = RgbaImage::new(1280, 720);
+        let phase = self.0.fetch_add(1, Ordering::Relaxed);
+        for (y, row) in image.as_mut().chunks_exact_mut(1280 * 4).enumerate() {
+            row.fill(if (y + phase as usize) % 32 < 4 {
+                30
+            } else {
+                220
+            });
+        }
+        Ok((self.list_monitors()?.remove(0), image))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(debug_assertions, ignore = "throughput benchmark; run with --release")]
+async fn sustained_motion_over_100ms_rtt() {
+    // A sender serializing every frame on its ACK cannot exceed 10 fps here.
+    let fps = measure_motion(LiveMediaCodec::Jpeg, true).await;
+    assert!(fps > 12.0, "stop-and-wait regression: {fps:.1} fps");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(debug_assertions, ignore = "throughput benchmark; run with --release")]
+async fn sustained_motion_on_loopback() {
+    let fps = measure_motion(LiveMediaCodec::Jpeg, false).await;
+    assert!(fps > 30.0, "loopback regression: {fps:.1} fps");
+    #[cfg(target_os = "macos")]
+    {
+        let fps = measure_motion(LiveMediaCodec::H264AnnexB, false).await;
+        assert!(fps > 30.0, "VideoToolbox regression: {fps:.1} fps");
+    }
+}
+
+async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
+    let bind = || {
+        ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .unwrap()
+    };
+    let host = bind();
+    let host_addr = host.local_addr().unwrap();
+    let fingerprint = host.identity().fingerprint_hex.clone();
+    let agent = AgentCore::new(
+        AgentConfig::new("test", PermissionLevel::ObserveOnly, host_addr.port()),
+        CaptureService::new(
+            Arc::new(MovingDesktop(AtomicU8::new(0))),
+            Arc::new(DpiMapper::new()),
+        ),
+        Arc::new(MockControlBackend::new()),
+        KillSwitch::new(),
+    );
+    let server = tokio::spawn(async move { agent.serve_endpoint(host).await });
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let relay = tokio::spawn(async move {
+        let mut client = None;
+        let mut buf = [0; 2048];
+        // A single FIFO keeps the delay deterministic. Spawning one timer per
+        // packet introduces artificial reordering/loss on a multithreaded runtime.
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            let (n, from) = tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(&(deadline, _, _)) = pending.front() {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if !pending.is_empty() => {
+                    let (_, packet, to): (_, Vec<u8>, std::net::SocketAddr) = pending.pop_front().unwrap();
+                    socket.send_to(&packet, to).await.unwrap();
+                    continue;
+                }
+                result = socket.recv_from(&mut buf) => result.unwrap(),
+            };
+            let to = if from == host_addr {
+                let Some(to) = client else { continue };
+                to
+            } else {
+                client = Some(from);
+                host_addr
+            };
+            pending.push_back((
+                tokio::time::Instant::now() + Duration::from_millis(50),
+                buf[..n].to_owned(),
+                to,
+            ));
+        }
+    });
+    let client = bind();
+    let session = client
+        .connect_direct_immediate(
+            if delayed { addr } else { host_addr },
+            "test",
+            Some(fingerprint),
+            "pacing",
+            Duration::from_secs(4),
+        )
+        .await
+        .unwrap();
+    session
+        .rpc(RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(1),
+            fps: 60,
+            max_dimension: 1280,
+            quality: 92,
+            codec,
+            prefer_uni_stream: true,
+        })
+        .await
+        .unwrap();
+    let measure = async {
+        let mut start = None;
+        let mut frames = 0;
+        loop {
+            let mut stream = session.accept_uni_stream().await.unwrap();
+            let bytes = stream
+                .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
+                .await
+                .unwrap();
+            let frame = UniMediaFrame::decode(&bytes).unwrap();
+            if frame.is_cursor_only() || frame.stationary_sharpen {
+                continue;
+            }
+            assert_eq!((frame.width, frame.height), (1280, 720));
+            assert_eq!(frame.codec, codec, "unexpected encoder fallback");
+            let elapsed = start.get_or_insert_with(Instant::now).elapsed();
+            if elapsed >= Duration::from_secs(2) {
+                break frames as f64 / elapsed.as_secs_f64();
+            }
+            frames += 1;
+        }
+    };
+    let fps = tokio::time::timeout(Duration::from_secs(6), measure)
+        .await
+        .unwrap();
+    eprintln!(
+        "720p {codec:?}, RTT {:?}: {fps:.1} received frames/s",
+        session.rtt()
+    );
+    session.close("done");
+    server.abort();
+    relay.abort();
+    fps
+}

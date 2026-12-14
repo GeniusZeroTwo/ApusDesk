@@ -1873,12 +1873,8 @@ async fn terminate_shell_process_tree(child_pid: Option<u32>, child: &mut tokio:
 
 /// Live RTT-aware adaptive pacing, concurrency, resolution, and compression policy.
 ///
-/// - `rtt >= 100ms` (e.g. high-RTT Tailscale DERP / ZeroTier Planet): strictly **at most 1 frame in flight**
-///   so Stage 2 waits for the current QUIC stream to drain before popping & encoding the freshest
-///   captured screen state (zero stale multi-frame queue lag!).
-/// - `65ms <= rtt < 100ms`: strictly **at most 2 frames in flight** with moderate resolution/quality adaptation.
-/// - `rtt < 40ms` (e.g. LAN or Direct UDP P2P): immediately restores 100% full
-///   requested resolution, 60fps overlapped pipeline (`6` frames / `512 KB`), and Q96 stationary text sharpening!
+/// Cover the ACK round trip with a bounded frame window. Byte budgets are
+/// ceilings; the live sender additionally follows QUIC congestion control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveMediaPolicy {
     pub max_inflight_frames: u32,
@@ -1904,13 +1900,26 @@ pub fn compute_adaptive_media_policy(
     let rtt_ms = rtt.as_millis() as u64;
     let clamped_dim = spec_max_dimension.clamp(320, 7680);
     let clamped_q = spec_quality.clamp(20, 100);
+    let effective_fps = spec_fps.clamp(
+        1,
+        match rtt_ms {
+            0..65 => 60,
+            65..100 => 48,
+            100..200 => 36,
+            _ => 24,
+        },
+    );
+    // A slot is held from encode start through the final packet's ACK. Allow
+    // one delayed ACK (25ms) and one frame for encoding, without a deep FIFO.
+    let max_inflight_frames =
+        (1 + ((rtt_ms.min(1000) + 25) * u64::from(effective_fps)).div_ceil(1000)).min(8) as u32;
 
     if rtt_ms >= 100 {
         if rtt_ms >= 200 {
             AdaptiveMediaPolicy {
-                max_inflight_frames: 1,
-                max_inflight_bytes: 44 * 1024,
-                effective_fps: spec_fps.clamp(1, 20),
+                max_inflight_frames,
+                max_inflight_bytes: 256 * 1024,
+                effective_fps,
                 effective_max_dimension: clamped_dim.min(1152),
                 fullscreen_bands: 2,
                 keyframe_jpeg_quality: clamped_q.min(50).clamp(36, 50),
@@ -1924,9 +1933,9 @@ pub fn compute_adaptive_media_policy(
         } else {
             let cap_dim = if rtt_ms >= 135 { 1280 } else { 1440 };
             AdaptiveMediaPolicy {
-                max_inflight_frames: 1,
-                max_inflight_bytes: 56 * 1024,
-                effective_fps: spec_fps.clamp(1, 28),
+                max_inflight_frames,
+                max_inflight_bytes: 384 * 1024,
+                effective_fps,
                 effective_max_dimension: clamped_dim.min(cap_dim),
                 fullscreen_bands: 2,
                 keyframe_jpeg_quality: clamped_q.min(56).clamp(42, 56),
@@ -1940,9 +1949,9 @@ pub fn compute_adaptive_media_policy(
         }
     } else if rtt_ms >= 65 {
         AdaptiveMediaPolicy {
-            max_inflight_frames: 2,
-            max_inflight_bytes: 112 * 1024,
-            effective_fps: spec_fps.clamp(1, 32),
+            max_inflight_frames,
+            max_inflight_bytes: 512 * 1024,
+            effective_fps,
             effective_max_dimension: clamped_dim.min(1600),
             fullscreen_bands: 2,
             keyframe_jpeg_quality: clamped_q.min(64).clamp(48, 64),
@@ -1955,9 +1964,9 @@ pub fn compute_adaptive_media_policy(
         }
     } else if rtt_ms >= 40 {
         AdaptiveMediaPolicy {
-            max_inflight_frames: 3,
-            max_inflight_bytes: 256 * 1024,
-            effective_fps: spec_fps.clamp(1, 45),
+            max_inflight_frames,
+            max_inflight_bytes: 768 * 1024,
+            effective_fps,
             effective_max_dimension: clamped_dim.min(2560),
             fullscreen_bands: 4,
             keyframe_jpeg_quality: clamped_q.clamp(60, 80),
@@ -1971,9 +1980,9 @@ pub fn compute_adaptive_media_policy(
     } else {
         // Fast native LAN / Direct UDP P2P (<40ms): 100% full sharp resolution, FPS, and Q96 text!
         AdaptiveMediaPolicy {
-            max_inflight_frames: 6,
-            max_inflight_bytes: 512 * 1024,
-            effective_fps: spec_fps.clamp(1, 60),
+            max_inflight_frames,
+            max_inflight_bytes: 2 * 1024 * 1024,
+            effective_fps,
             effective_max_dimension: clamped_dim,
             fullscreen_bands: 4,
             keyframe_jpeg_quality: clamped_q.clamp(62, 84),
@@ -2057,8 +2066,7 @@ impl Drop for PipelineCleanupGuard {
 ///   overwriting (and recycling) any unencoded frame so Stage 2 always encodes the **freshest**
 ///   screen state rather than a stale snapshot parked behind slow relay round-trips.
 /// - **Stage 2 (Parallel SIMD Dirty-Rect / 4-Band Encoder)**: Waits for live RTT-aware
-///   in-flight backpressure (`1` frame on `rtt >= 100ms`, `2` frames on `65..100ms`,
-///   `6` frames on `<40ms` Direct P2P) BEFORE popping `latest_raw`, coalescing
+///   in-flight backpressure BEFORE popping `latest_raw`, coalescing
 ///   all intermediate dirty rects onto a single crisp frame.
 /// - **Stage 3 (Concurrent QUIC Uni-Stream Sender)**: Transmits `ZTM2` frames and releases the
 ///   `InflightFrameGuard` only when `send.stopped()` confirms stream drain (or resets timed-out
@@ -2109,9 +2117,11 @@ async fn run_overlapped_uni_media_pipeline(
     let spawn_ok = std::thread::Builder::new()
         .name("apus-cap".into())
         .spawn(move || {
+            let mut live_capture = cap_svc.live_capture();
             let mut active_max_dim: Option<u32> = None;
             let mut last_spec_max_dim: u32 = 0;
             let mut upscale_ready_ticks: u8 = 0;
+            let mut next_tick = std::time::Instant::now();
 
             loop {
                 if cap_stop.load(Ordering::Acquire) {
@@ -2177,13 +2187,17 @@ async fn run_overlapped_uni_media_pipeline(
                     LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                 );
 
-                if let Ok((_, raw_rgba)) = cap_svc.capture_raw_resized(
+                if let Ok(raw_rgba) = live_capture.capture(
                     spec.monitor_id,
+                    spec.fps,
+                    spec.max_dimension,
                     effective_max_dim,
-                    false,
                     want_hw_h264,
                 ) {
-                    let superseded = cap_latest.lock().replace(Arc::new(raw_rgba));
+                    if cap_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let superseded = cap_latest.lock().replace(raw_rgba);
                     if let Some(old_arc) = superseded
                         && let Ok(owned) = Arc::try_unwrap(old_arc)
                     {
@@ -2201,10 +2215,21 @@ async fn run_overlapped_uni_media_pipeline(
                 } else {
                     base_interval
                 };
-                let elapsed = tick_started.elapsed();
-                if elapsed < target_interval {
+                // Keep an absolute cadence. Relative sleeps accumulate the OS
+                // scheduler's timer slack on every frame. Discard missed slots
+                // after a stall instead of capturing a burst to catch up.
+                if tick_started < next_tick
+                    || tick_started.duration_since(next_tick) >= target_interval
+                {
+                    next_tick = tick_started;
+                }
+                next_tick += target_interval;
+                let now = std::time::Instant::now();
+                if now < next_tick {
                     let mut lock = cap_latest.lock();
-                    let _ = cap_cvar.wait_for(&mut lock, target_interval - elapsed);
+                    let _ = cap_cvar.wait_until(&mut lock, next_tick);
+                } else {
+                    next_tick = now;
                 }
             }
         });
@@ -2292,15 +2317,15 @@ async fn run_overlapped_uni_media_pipeline(
                 break;
             }
 
-            // Wait for actual QUIC stream drain BEFORE popping `enc_latest` so high-RTT virtual
-            // sessions (`1` frame in flight for >=100ms / relay, `2` for 65..100ms) always coalesce
-            // dirty rects onto the very freshest screen snapshot!
+            // Apply backpressure before taking the latest snapshot. Never drop
+            // an already encoded delta that a later frame may depend on.
             let (mut inflight_guard, policy) = loop {
                 if enc_conn.close_reason().is_some() {
                     return;
                 }
                 let notified = enc_inflight.notify.notified();
-                let live_rtt = enc_conn.stats().path.rtt;
+                let path = enc_conn.stats().path;
+                let live_rtt = path.rtt;
                 enc_rtt_us.store(
                     live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
                     Ordering::Relaxed,
@@ -2314,8 +2339,12 @@ async fn run_overlapped_uni_media_pipeline(
                 );
                 let cur_frames = enc_inflight.frames.load(Ordering::Acquire);
                 let cur_bytes = enc_inflight.bytes.load(Ordering::Acquire);
+                // Allow a small margin for delayed ACKs. A single large keyframe
+                // always makes progress, even during congestion recovery.
+                let byte_budget =
+                    (path.cwnd + path.cwnd / 4).min(u64::from(pol.max_inflight_bytes));
                 if cur_frames < pol.max_inflight_frames
-                    && (cur_frames == 0 || cur_bytes < pol.max_inflight_bytes)
+                    && (cur_frames == 0 || u64::from(cur_bytes) < byte_budget)
                 {
                     enc_inflight.frames.fetch_add(1, Ordering::AcqRel);
                     break (
@@ -2384,7 +2413,22 @@ async fn run_overlapped_uni_media_pipeline(
                 let dirty_mask = if is_reset {
                     ALL_DIRTY_TILES_MASK
                 } else if let Some(prev) = prev_opt.as_ref() {
-                    detect_dirty_tile_mask(prev, &cur_arc)
+                    if Arc::ptr_eq(prev, &cur_arc) {
+                        0
+                    } else if want_hw_h264
+                        && is_hardware_h264_available()
+                        && enc_slot.lock().is_some()
+                    {
+                        // Video uses a single full-frame reference. Stop at the
+                        // first change instead of walking all 48 bitmap tiles.
+                        if prev.as_raw() == cur_arc.as_raw() {
+                            0
+                        } else {
+                            ALL_DIRTY_TILES_MASK
+                        }
+                    } else {
+                        detect_dirty_tile_mask(prev, &cur_arc)
+                    }
                 } else {
                     ALL_DIRTY_TILES_MASK
                 };
@@ -2697,29 +2741,35 @@ mod tests {
     use crate::autohost::{PersistedMeshSettings, load_mesh_settings_from, save_mesh_settings_to};
 
     #[test]
-    fn adaptive_media_policy_enforces_1_to_2_frame_backpressure_and_restores_full_sharp_quality() {
-        // 1. High-RTT external Virtual Overlay (e.g. Tailscale DERP / ZeroTier Planet at 240ms) -> 1 frame in flight + 1152p downscale
+    fn adaptive_media_policy_covers_ack_delay_and_restores_full_sharp_quality() {
+        for rtt in [5, 40, 65, 80, 100, 120, 150, 200, 240] {
+            let p = compute_adaptive_media_policy(Duration::from_millis(rtt), 60, 3840, 92);
+            assert!(
+                u64::from(p.max_inflight_frames) * 1000 >= (rtt + 25) * u64::from(p.effective_fps)
+            );
+            assert!(p.max_inflight_frames <= 8);
+            assert_eq!(
+                compute_adaptive_media_policy(Duration::from_millis(rtt), 15, 1920, 80)
+                    .effective_fps,
+                15
+            );
+        }
         let high_derp = compute_adaptive_media_policy(Duration::from_millis(240), 60, 3840, 92);
-        assert_eq!(high_derp.max_inflight_frames, 1);
         assert_eq!(high_derp.effective_max_dimension, 1152);
-        assert!(high_derp.effective_fps <= 20);
+        assert_eq!(high_derp.effective_fps, 24);
         assert!(high_derp.motion_jpeg_quality <= 48);
         assert!(high_derp.h264_max_bitrate_bps.is_some());
 
-        // 2. Elevated WAN / overlay RTT (120ms) -> 1 frame in flight + 1440p cap
         let elevated = compute_adaptive_media_policy(Duration::from_millis(120), 60, 3840, 92);
-        assert_eq!(elevated.max_inflight_frames, 1);
+        assert!(elevated.effective_fps >= 30);
         assert!(elevated.effective_max_dimension <= 1440);
         assert!(elevated.keyframe_jpeg_quality <= 56);
 
-        // 3. Medium-high RTT path (75ms, in 65..100ms band) -> strictly at most 2 frames in flight
         let mid_wan = compute_adaptive_media_policy(Duration::from_millis(75), 60, 3840, 92);
-        assert_eq!(mid_wan.max_inflight_frames, 2);
         assert_eq!(mid_wan.effective_max_dimension, 1600);
 
         // 4. Direct UDP P2P / LAN (<40ms, e.g. 18ms) -> immediately restores 100% native 4K/60fps/Q96 clarity!
         let direct_p2p = compute_adaptive_media_policy(Duration::from_millis(18), 60, 3840, 92);
-        assert_eq!(direct_p2p.max_inflight_frames, 6);
         assert_eq!(direct_p2p.effective_fps, 60);
         assert_eq!(direct_p2p.effective_max_dimension, 3840);
         assert_eq!(direct_p2p.stationary_sharpen_quality, 96);
