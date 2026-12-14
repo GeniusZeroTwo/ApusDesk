@@ -4,6 +4,11 @@
 //! and Emergency AI Kill Switch.
 
 pub mod cursor;
+mod file_drag;
+#[cfg(target_os = "macos")]
+use file_drag::drag_pasteboard;
+pub use file_drag::left_button_down;
+use file_drag::take_dragged_files;
 pub mod overlay;
 
 use std::process::Command;
@@ -279,6 +284,15 @@ pub trait ControlBackend: Send + Sync + 'static {
     fn hotkey(&self, keys: &[String]) -> Result<()>;
 
     fn clipboard_get(&self) -> Result<String>;
+
+    fn clipboard_files(&self) -> Result<Vec<std::path::PathBuf>> {
+        anyhow::bail!("当前环境不支持文件剪贴板")
+    }
+
+    fn take_file_drag(&self) -> Result<Vec<std::path::PathBuf>> {
+        anyhow::bail!("当前环境不支持拖出文件")
+    }
+
     fn clipboard_set(&self, text: &str) -> Result<()>;
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>>;
@@ -306,6 +320,10 @@ pub trait ControlBackend: Send + Sync + 'static {
     /// Non-blocking query returning the current global OS cursor shape on the controlled host.
     fn query_cursor_shape(&self) -> RemoteCursorShape {
         RemoteCursorShape::Default
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        None
     }
 }
 
@@ -393,6 +411,8 @@ fn plan_double_click_execution(elapsed_since_first_press: Option<Duration>) -> (
 }
 
 struct EnigoWorkerState {
+    #[cfg(target_os = "macos")]
+    drag_change_count: isize,
     enigo: Option<Enigo>,
     held_buttons: Vec<Button>,
     pending_button_press: Option<(Button, Instant)>,
@@ -462,6 +482,8 @@ impl NativeControlBackend {
             .spawn(move || {
                 init_platform_dpi_awareness();
                 let mut state = EnigoWorkerState {
+                    #[cfg(target_os = "macos")]
+                    drag_change_count: 0,
                     enigo: None,
                     held_buttons: Vec::new(),
                     pending_button_press: None,
@@ -650,6 +672,10 @@ impl ControlBackend for NativeControlBackend {
         let btn = to_enigo_button(button);
         let dir = if pressed { Press } else { Release };
         self.with_worker(move |state| {
+            #[cfg(target_os = "macos")]
+            if pressed && btn == Button::Left {
+                state.drag_change_count = drag_pasteboard().changeCount();
+            }
             let enigo = state.ensure_enigo()?;
             enigo
                 .move_mouse(logical_x, logical_y, Coordinate::Abs)
@@ -811,6 +837,22 @@ impl ControlBackend for NativeControlBackend {
 
     fn clipboard_get(&self) -> Result<String> {
         self.with_clipboard(|cb| Ok(cb.get_text().unwrap_or_default()))
+    }
+
+    fn clipboard_files(&self) -> Result<Vec<std::path::PathBuf>> {
+        self.with_clipboard(|cb| cb.get().file_list().context("请先在被控端复制文件"))
+    }
+
+    fn take_file_drag(&self) -> Result<Vec<std::path::PathBuf>> {
+        self.with_worker(|state| {
+            anyhow::ensure!(
+                state.held_buttons.contains(&Button::Left),
+                "没有正在拖动的文件"
+            );
+            let result = take_dragged_files(state);
+            state.release_all();
+            result
+        })
     }
 
     fn clipboard_set(&self, text: &str) -> Result<()> {
@@ -1029,6 +1071,10 @@ impl ControlBackend for NativeControlBackend {
 
     fn query_cursor_shape(&self) -> RemoteCursorShape {
         query_system_cursor_shape()
+    }
+
+    fn cursor_position(&self) -> Option<(i32, i32)> {
+        cursor::position()
     }
 }
 
@@ -1307,6 +1353,7 @@ pub enum RecordedControlOp {
 #[derive(Debug, Default)]
 pub struct MockControlBackend {
     ops: Mutex<Vec<RecordedControlOp>>,
+    drag_files: Mutex<Vec<std::path::PathBuf>>,
     clipboard: Mutex<String>,
     cursor_shape: Mutex<RemoteCursorShape>,
 }
@@ -1322,6 +1369,10 @@ impl MockControlBackend {
 
     pub fn set_cursor_shape(&self, shape: RemoteCursorShape) {
         *self.cursor_shape.lock() = shape;
+    }
+
+    pub fn set_drag_files(&self, paths: Vec<std::path::PathBuf>) {
+        *self.drag_files.lock() = paths;
     }
 }
 
@@ -1431,6 +1482,10 @@ impl ControlBackend for MockControlBackend {
 
     fn clipboard_get(&self) -> Result<String> {
         Ok(self.clipboard.lock().clone())
+    }
+
+    fn take_file_drag(&self) -> Result<Vec<std::path::PathBuf>> {
+        Ok(std::mem::take(&mut *self.drag_files.lock()))
     }
 
     fn clipboard_set(&self, text: &str) -> Result<()> {

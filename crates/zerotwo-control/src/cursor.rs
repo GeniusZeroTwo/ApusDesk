@@ -367,6 +367,21 @@ pub fn query_system_cursor_shape() -> RemoteCursorShape {
     }
 }
 
+pub(crate) fn position() -> Option<(i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::position()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::position()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 // ===========================================================================
 // macOS Global System Cursor Classifier (`CGSCurrentCursorSeed` + `NSCursor`)
 // ===========================================================================
@@ -407,6 +422,8 @@ mod macos_impl {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGSCurrentCursorSeed() -> i32;
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
         fn CGColorSpaceRelease(space: *mut c_void);
@@ -422,6 +439,24 @@ mod macos_impl {
         fn CGContextRelease(c: *mut c_void);
         fn CGContextClearRect(c: *mut c_void, rect: CGRect);
         fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(obj: *const c_void);
+    }
+
+    pub(super) fn position() -> Option<(i32, i32)> {
+        // Quartz uses the same top-left, global display points as our monitors.
+        unsafe {
+            let event = CGEventCreate(ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let pt = CGEventGetLocation(event);
+            CFRelease(event);
+            Some((pt.x.floor() as i32, pt.y.floor() as i32))
+        }
     }
 
     #[link(name = "AppKit", kind = "framework")]
@@ -1208,9 +1243,15 @@ mod windows_impl {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> Bool;
         fn GetCursorInfo(pci: *mut CursorInfo) -> Bool;
         fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> Hcursor;
         fn GetIconInfo(h_icon: Hcursor, piconinfo: *mut IconInfo) -> Bool;
+    }
+
+    pub(super) fn position() -> Option<(i32, i32)> {
+        let mut pt = Point { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
     }
 
     #[link(name = "gdi32")]

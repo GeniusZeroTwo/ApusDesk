@@ -155,6 +155,7 @@
     monitor: { id: 0, logical_x: 0, logical_y: 0, logical_width: 1440, logical_height: 900 },
     framesThisSec: 0,
     motionFramesThisSec: 0,
+    mediaStats: null,
     latestRttMs: null,
     latestCodecLabel: "",
     aiTarget: null,
@@ -185,6 +186,8 @@
     hasRenderedFrame: false,
     lastRenderedFrameId: null,
     remoteCursorByte: null,
+    showRemoteCursor: readSavedBool("apusdesk.showRemoteCursor", true),
+    remotePosition: null,
     remoteCursorCss: "",
     heldKeys: new Set(),
     codeToHeldKey: new Map(),
@@ -904,7 +907,7 @@
     if (presetSel && presetSel.value !== state.viewMode) {
       presetSel.value = state.viewMode;
     }
-    document.querySelectorAll(".view-mode-opt").forEach((btn) => {
+    document.querySelectorAll("[data-view-mode]").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-view-mode") === state.viewMode);
     });
   }
@@ -997,21 +1000,14 @@
   const viewPopover = el("hud-view-popover");
   const clipboardPopover = el("hud-clipboard-popover");
   const shieldPopover = el("hud-shield-popover");
+  const popovers = [...hud.querySelectorAll(".hud-popover")];
 
   function anyHudPopoverOpen() {
-    return (
-      !qualityPopover.classList.contains("hidden") ||
-      !viewPopover.classList.contains("hidden") ||
-      !clipboardPopover.classList.contains("hidden") ||
-      !shieldPopover.classList.contains("hidden")
-    );
+    return popovers.some((p) => !p.classList.contains("hidden"));
   }
 
   function closeAllHudPopovers() {
-    qualityPopover.classList.add("hidden");
-    viewPopover.classList.add("hidden");
-    clipboardPopover.classList.add("hidden");
-    shieldPopover.classList.add("hidden");
+    for (const p of popovers) p.classList.add("hidden");
   }
 
   function clearHudCollapseTimer() {
@@ -1058,15 +1054,16 @@
     el("stage-container").focus();
   });
 
-  el("hud-view-btn").addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    qualityPopover.classList.add("hidden");
-    clipboardPopover.classList.add("hidden");
-    shieldPopover.classList.add("hidden");
-    viewPopover.classList.toggle("hidden");
-  });
+  for (const popover of popovers) {
+    el(popover.id.replace("-popover", "-btn")).addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const open = popover.classList.contains("hidden");
+      closeAllHudPopovers();
+      if (open) popover.classList.remove("hidden");
+    });
+  }
 
-  document.querySelectorAll(".view-mode-opt").forEach((btn) => {
+  document.querySelectorAll("[data-view-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.getAttribute("data-view-mode");
       setViewMode(mode, true);
@@ -1086,29 +1083,119 @@
     });
   });
 
-  el("hud-quality-btn").addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    viewPopover.classList.add("hidden");
-    clipboardPopover.classList.add("hidden");
-    shieldPopover.classList.add("hidden");
-    qualityPopover.classList.toggle("hidden");
+  const dropLabels = { to_remote: "单向", both: "双向", disabled: "禁用" };
+  const dragTray = el("file-drag-tray");
+  const dropHint = el("file-drop-hint");
+  let dropMode = "to_remote";
+  let dragPending = false;
+  let dragGeneration = 0;
+  let dragOrigin = null;
+  let canDragFiles = false;
+
+  function resetFileDrag() {
+    dragGeneration++;
+    dragPending = false;
+    dragOrigin = null;
+    dragTray.classList.add("hidden");
+    dropHint.classList.add("hidden");
+  }
+
+  function setDropMode(mode) {
+    if (!Object.hasOwn(dropLabels, mode)) mode = "to_remote";
+    if (mode !== dropMode) {
+      if (dragPending && dragOrigin) invoke("release_all_inputs").catch(() => {});
+      resetFileDrag();
+    }
+    dropMode = mode;
+    try { localStorage.setItem("apusdesk.dropMode", mode); } catch (_) {}
+    el("hud-drop-btn").textContent = `拖放: ${dropLabels[mode]} ▾`;
+    for (const option of hud.querySelectorAll("[data-drop-mode]")) {
+      option.classList.toggle("active", option.dataset.dropMode === mode);
+      option.setAttribute("aria-pressed", String(option.dataset.dropMode === mode));
+    }
+    el("prepare-copied-files").classList.toggle("hidden", mode !== "both");
+    invoke("set_file_drop_mode", { mode }).catch((e) => {
+      if (tauri) showNoticeToast(`拖放设置失败：${e}`);
+    });
+  }
+  try { dropMode = localStorage.getItem("apusdesk.dropMode") || dropMode; } catch (_) {}
+  setDropMode(dropMode);
+  hud.querySelectorAll("[data-drop-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setDropMode(btn.dataset.dropMode);
+      closeAllHudPopovers();
+      scheduleHudCollapse();
+      el("stage-container").focus();
+    });
+  });
+  listen("tauri://drag-enter", () => {
+    if (!state.connected) return;
+    if (dropMode === "disabled") return showNoticeToast("文件拖放已禁用");
+    if (!canDragFiles) return showNoticeToast("文件拖放需要被控端授予完全控制权限");
+    dropHint.classList.remove("hidden");
+  });
+  for (const event of ["tauri://drag-leave", "tauri://drag-drop"]) {
+    listen(event, () => dropHint.classList.add("hidden"));
+  }
+  listen("zerotwo://file-progress", ({ payload: [upload, done, total] }) => {
+    if (state.connected) showNoticeToast(`${upload ? "发送" : "接收"}文件 ${Math.floor(done * 100 / total)}%`);
+  });
+  listen("zerotwo://file-drop-result", ({ payload }) => {
+    if (state.connected) showNoticeToast(payload);
   });
 
-  el("hud-clipboard-btn").addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    viewPopover.classList.add("hidden");
-    qualityPopover.classList.add("hidden");
-    shieldPopover.classList.add("hidden");
-    clipboardPopover.classList.toggle("hidden");
+  function dragPreparedFiles() {
+    invoke("start_file_drag").catch((e) => showNoticeToast(`拖出失败：${e}`));
+  }
+  el("file-drag-ready").addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragPreparedFiles();
+  });
+  el("file-drag-close").addEventListener("click", () => {
+    dragTray.classList.add("hidden");
+    invoke("clear_file_drag").catch(() => {});
   });
 
-  el("hud-shield-btn").addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    viewPopover.classList.add("hidden");
-    qualityPopover.classList.add("hidden");
-    clipboardPopover.classList.add("hidden");
-    shieldPopover.classList.toggle("hidden");
-  });
+  async function takeRemoteFiles(fromDrag) {
+    if (!state.connected || dropMode !== "both" || dragPending) return;
+    const generation = dragGeneration;
+    dragPending = true;
+    closeAllHudPopovers();
+    if (fromDrag) {
+      state.heldButtons.delete("left");
+      cancelPendingPointerFlush();
+    }
+    try {
+      const names = await invoke("prepare_file_drag", { fromDrag });
+      if (generation !== dragGeneration) return;
+      const label = names.length > 1 ? `${names.length} 个文件` : names[0];
+      el("file-drag-ready").textContent = `拖至本机文件夹 · ${label}`;
+      el("file-drag-ready").title = names.join("\n");
+      dragTray.classList.remove("hidden");
+      if (fromDrag && dragOrigin) dragPreparedFiles();
+      showNoticeToast("文件已就绪，可拖至本机文件夹");
+    } catch (e) {
+      if (generation !== dragGeneration) return;
+      if (fromDrag) invoke("release_all_inputs").catch(() => {});
+      if (!fromDrag || !String(e).includes("没有正在拖动的文件")) showNoticeToast(`取回失败：${e}`);
+    } finally {
+      if (generation === dragGeneration) {
+        dragPending = false;
+        dragOrigin = null;
+      }
+    }
+  }
+  el("prepare-copied-files").addEventListener("click", () => takeRemoteFiles(false));
+
+  function tryDragOut(ev) {
+    if (!dragOrigin || !state.heldButtons.has("left") || !(ev.buttons & 1) || dragPending) return false;
+    const x = ev.clientX, y = ev.clientY;
+    if (Math.min(x, y, innerWidth - x, innerHeight - y) > 4 ||
+        Math.hypot(x - dragOrigin.x, y - dragOrigin.y) < 12) return false;
+    takeRemoteFiles(true);
+    return true;
+  }
 
   // ==================== 双向剪贴板同步控制 & 反投毒单向隔离 & 主控 AI 防火墙 ====================
   function currentClipboardStatusText() {
@@ -1211,11 +1298,48 @@
     showSecurityToast(msg, "info");
   }
 
+  const pointer = el("remote-pointer");
+  function renderRemotePointer() {
+    const m = state.monitor;
+    const p = state.remotePosition;
+    if (!state.showRemoteCursor || !state.connected || !m || !p || state.remoteCursorCss === "none") {
+      pointer.classList.add("hidden");
+      return;
+    }
+    const x = (p.x - m.logical_x) / m.logical_width;
+    const y = (p.y - m.logical_y) / m.logical_height;
+    const rect = getCachedCanvasRect();
+    const overlapsLocal = state.pointerInWindow &&
+      Math.hypot(rect.left + x * rect.width - state.pointerClientX,
+                 rect.top + y * rect.height - state.pointerClientY) < 5;
+    pointer.classList.toggle("hidden", overlapsLocal || !(x >= 0 && x < 1 && y >= 0 && y < 1));
+    pointer.style.left = `${x * 100}%`;
+    pointer.style.top = `${y * 100}%`;
+  }
+
+  listen("zerotwo://cursor-position", ({ payload }) => {
+    if (!state.connected || !payload) return;
+    state.remotePosition = payload;
+    renderRemotePointer();
+  });
+
+  const cursorChecks = [el("settings-remote-cursor-check"), el("hud-remote-cursor-check")];
+  for (const check of cursorChecks) {
+    check.checked = state.showRemoteCursor;
+    check.addEventListener("change", () => {
+      state.showRemoteCursor = check.checked;
+      for (const other of cursorChecks) other.checked = check.checked;
+      try { localStorage.setItem("apusdesk.showRemoteCursor", check.checked ? "1" : "0"); } catch (_) {}
+      syncStageCursorStyle();
+    });
+  }
+
   function syncStageCursorStyle() {
+    renderRemotePointer();
     const stage = el("stage-container");
     if (!stage) return;
     const controlActive = state.connected && Boolean(el("human-control-toggle")?.checked);
-    const desired = controlActive ? state.remoteCursorCss : "";
+    const desired = controlActive && state.showRemoteCursor ? state.remoteCursorCss : "";
     if (stage.style.cursor !== desired) {
       stage.style.cursor = desired;
     }
@@ -1232,6 +1356,8 @@
   }
 
   function resetRemoteCursorStyle() {
+    state.remotePosition = null;
+    pointer.classList.add("hidden");
     state.remoteCursorByte = null;
     state.remoteCursorCss = "";
     const stage = el("stage-container");
@@ -1435,29 +1561,6 @@
     }
   });
 
-  // 支持沿屏幕顶边左右拖动悬浮控制栏，彻底避免遮挡远端任意标签页
-  (() => {
-    let dragging = false;
-    let startX = 0;
-    let startLeftPx = 0;
-    el("hud-drag-handle").addEventListener("mousedown", (ev) => {
-      dragging = true;
-      startX = ev.clientX;
-      startLeftPx = hud.getBoundingClientRect().left + hud.offsetWidth / 2;
-      ev.preventDefault();
-    });
-    window.addEventListener("mousemove", (ev) => {
-      if (!dragging) return;
-      const minX = 140;
-      const maxX = Math.max(minX, window.innerWidth - 140);
-      const next = Math.min(maxX, Math.max(minX, startLeftPx + (ev.clientX - startX)));
-      hud.style.left = `${(next / Math.max(1, window.innerWidth)) * 100}%`;
-    });
-    window.addEventListener("mouseup", () => {
-      dragging = false;
-    });
-  })();
-
   // 原生全屏模式切换
   async function updateFullscreenUi(nextVal) {
     state.isFullscreen = Boolean(nextVal);
@@ -1629,6 +1732,7 @@
   }
 
   function releaseAllHeldInputs() {
+    dragOrigin = null;
     clearPendingDoubleDown();
     clearInputTimers();
     state.suppressNextDblClick = false;
@@ -1644,6 +1748,27 @@
 
   let pendingVideoFrame = null;
   let videoPaint = null;
+  let lastVideoPaint = 0;
+  function paintLatestVideo() {
+    videoPaint = null;
+    const frame = pendingVideoFrame;
+    pendingVideoFrame = null;
+    if (!frame) return;
+    lastVideoPaint = performance.now();
+    try {
+      const vw = frame.displayWidth;
+      const vh = frame.displayHeight;
+      if (desktopPresenter.presentFull(vw, vh, frame)) {
+        overlayCanvas.width = vw;
+        overlayCanvas.height = vh;
+        applyViewModeLayout(false);
+      }
+      state.framesThisSec++;
+      state.hasRenderedFrame = true;
+    } finally {
+      frame.close();
+    }
+  }
 
   function closeHardwareDecoder() {
     if (videoPaint !== null) cancelAnimationFrame(videoPaint);
@@ -1672,6 +1797,7 @@
   }
 
   async function resetDisconnectedUi(reasonText = null) {
+    resetFileDrag();
     clearPendingDoubleDown();
     clearInputTimers();
     state.suppressNextDblClick = false;
@@ -1826,12 +1952,15 @@
   }
 
   function applyConnectedSessionInfo(info, isReconnect) {
+    resetFileDrag();
+    canDragFiles = info.system?.permission === "full_access";
     state.connected = true;
     state.reconnecting = false;
     state.manualDisconnect = false;
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaWakeupPending = false;
     state.lastRenderedFrameId = null;
+    state.mediaStats = null;
     state.hasRenderedFrame = false;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
@@ -1918,6 +2047,7 @@
 
   async function runAutoReconnectLoop() {
     if (state.reconnecting || state.manualDisconnect || !state.lastConnectParams) return;
+    resetFileDrag();
     state.reconnecting = true;
     state.connected = false;
 
@@ -2371,6 +2501,7 @@
       if (found) {
         const changedMon = !state.monitor || state.monitor.id !== found.id;
         state.monitor = found;
+        renderRemotePointer();
         applyViewModeLayout(true);
         if (changedMon && state.connected && state.autoFitWindow && !state.isFullscreen) {
           fitControllerWindowToRemote(1.0, false);
@@ -2490,29 +2621,16 @@
       state.hwDecoder = new VideoDecoder({
         output: (videoFrame) => {
           state.hwConsecutiveErrors = 0;
-          // Decode every reference, but upload only the freshest output per
-          // display refresh when QUIC delivers several frames together.
+          // Present paced output immediately. A 30Hz WebView animation clock
+          // must not discard every other decoded frame on a 60Hz desktop.
           pendingVideoFrame?.close();
           pendingVideoFrame = videoFrame;
-          if (videoPaint !== null) return;
-          videoPaint = requestAnimationFrame(() => {
-            videoPaint = null;
-            const frame = pendingVideoFrame;
-            pendingVideoFrame = null;
-            try {
-              const vw = frame.displayWidth;
-              const vh = frame.displayHeight;
-              if (desktopPresenter.presentFull(vw, vh, frame)) {
-                overlayCanvas.width = vw;
-                overlayCanvas.height = vh;
-                applyViewModeLayout(false);
-              }
-              state.framesThisSec++;
-              state.hasRenderedFrame = true;
-            } finally {
-              frame.close();
-            }
-          });
+          if (!document.hidden && performance.now() - lastVideoPaint >= 8) {
+            if (videoPaint !== null) cancelAnimationFrame(videoPaint);
+            paintLatestVideo();
+          } else if (videoPaint === null) {
+            videoPaint = requestAnimationFrame(paintLatestVideo);
+          }
         },
         error: (e) => {
           console.warn("WebCodecs VideoDecoder error:", e);
@@ -2730,6 +2848,9 @@
     }
   }
 
+  // Overlap a single IPC read with bitmap decoding. Keep rendering ordered
+  // and leave further frames in the Rust inbox for occlusion culling.
+  let activeRender = Promise.resolve();
   async function drainMediaFrames() {
     if (state.drainingMedia) {
       state.mediaWakeupPending = true;
@@ -2737,18 +2858,21 @@
     }
     state.drainingMedia = true;
     try {
-      while (state.connected) {
+      do {
         state.mediaWakeupPending = false;
         const sessionGen = state.mediaSessionGen;
         const rawResp = await invoke("pull_media_frames");
         if (!state.connected || state.mediaSessionGen !== sessionGen) break;
         const bytes = toUint8View(rawResp);
-        if (!bytes || bytes.byteLength < 12) {
-          if (state.mediaWakeupPending) continue;
-          break;
+        if (bytes && bytes.byteLength >= 12) {
+          await activeRender;
+          if (!state.connected || state.mediaSessionGen !== sessionGen) break;
+          activeRender = consumeZtfbBatch(bytes, sessionGen).catch((e) => {
+            console.warn("Media decode failed:", e);
+            requestPliKeyframe();
+          });
         }
-        await consumeZtfbBatch(bytes, sessionGen);
-      }
+      } while (state.mediaWakeupPending && state.connected);
     } catch (e) {
       console.warn("drainMediaFrames error:", e);
     } finally {
@@ -2767,10 +2891,12 @@
 
   listen("zerotwo://route-upgraded", (event) => {
     if (!state.connected || !event.payload) return;
+    resetFileDrag();
+    state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
+    state.mediaStats = null;
+    closeHardwareDecoder();
     const { remote_addr, path_label, rtt_ms } = event.payload;
     state.lastRenderedFrameId = null;
-    state.lastH264FrameId = null;
-    state.h264AwaitingKeyframe = true;
     const hostTitle = state.hostDisplayName || remote_addr;
     const isExtOverlay = String(path_label || "").startsWith("Virtual Overlay");
     const routeTag = isExtOverlay ? "虚拟网" : "直连";
@@ -2964,14 +3090,17 @@
       state.pointerClientX = ev.clientX;
       state.pointerClientY = ev.clientY;
       state.pointerInWindow = true;
+      if (state.remotePosition && state.showRemoteCursor) renderRemotePointer();
       if (!state.overlayLoopRunning && isEdgePanCandidateNow()) {
         ensureOverlayLoop();
       }
     },
     { passive: true }
   );
-  document.addEventListener("mouseleave", () => {
+  document.addEventListener("mouseleave", (ev) => {
+    tryDragOut(ev);
     state.pointerInWindow = false;
+    renderRemotePointer();
   });
 
   setInterval(() => {
@@ -2988,6 +3117,9 @@
     }
   }, 500);
 
+  listen("zerotwo://media-stats", ({ payload: [stats, incoming] }) => {
+    if (state.connected) state.mediaStats = { ...stats, incoming, at: performance.now() };
+  });
   let fpsSampleAt = performance.now();
   setInterval(() => {
     const now = performance.now();
@@ -2998,7 +3130,11 @@
     state.framesThisSec = 0;
     state.motionFramesThisSec = 0;
     if (document.hidden || !state.connected) return;
-    el("fps-metric").title = `目标 ${el("fps-select").value} FPS · 送入渲染 ${received} FPS · 绘制 ${count} FPS`;
+    const s = state.mediaStats;
+    const stages = s && now - s.at < 3000
+      ? `采集 ${s.captured} · 编码 ${s.encoded} · 接收 ${s.incoming} · 平均编码 ${s.encode_ms} ms · 等待发送 ${s.blocked_ms} ms\n`
+      : "";
+    el("fps-metric").title = `目标 ${el("fps-select").value} FPS · ${desktopPresenter.sourceWidth()} × ${desktopPresenter.sourceHeight()}\n${stages}送入渲染 ${received} FPS · 绘制 ${count} FPS`;
     const fpsText =
       count > 0
         ? `${count} FPS`
@@ -3048,6 +3184,7 @@
 
   function handlePointerMove(ev) {
     if (!state.connected || !el("human-control-toggle").checked) return;
+    if (tryDragOut(ev) || (dragPending && dragOrigin)) return;
     if (ev.target !== desktopCanvas && state.heldButtons.size === 0 && !state.pendingDoubleDown) {
       return;
     }
@@ -3118,6 +3255,8 @@
     }
 
     if (button === "left") {
+      dragOrigin = dropMode === "both" && canDragFiles && !dragPending
+        ? { x: ev.clientX, y: ev.clientY } : null;
       state.suppressNextDblClick = false;
       state.lastLeftDown = { lx: rawCoords.lx, ly: rawCoords.ly, at: performance.now() };
     }
@@ -3136,6 +3275,10 @@
     if (!state.connected || !el("human-control-toggle").checked) return;
     cancelPendingPointerFlush();
     const button = ev.button === 2 ? "right" : ev.button === 1 ? "middle" : "left";
+    if (button === "left") {
+      dragOrigin = null;
+      if (dragPending && !state.heldButtons.has(button)) return;
+    }
     if (button === "left" && state.pendingDoubleDown) {
       if (ev.target !== desktopCanvas) {
         const pending = state.pendingDoubleDown;
@@ -3151,7 +3294,7 @@
       }
       return;
     }
-    if (ev.target !== desktopCanvas && !state.heldButtons.has(button)) {
+    if (!state.heldButtons.has(button)) {
       return;
     }
     state.heldButtons.delete(button);

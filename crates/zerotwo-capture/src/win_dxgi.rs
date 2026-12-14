@@ -1,6 +1,6 @@
 //! Session-local desktop duplication. The capture thread owns the device,
 //! immediate context, and reusable readback texture for their entire lifetime.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Graphics::{
@@ -129,10 +129,8 @@ impl Duplication {
         }
         RgbaImage::from_raw(w, h, pixels).context("invalid desktop dimensions")
     }
-}
 
-impl DesktopStream for Duplication {
-    fn next_frame(&mut self, timeout: Duration) -> Result<Option<RgbaImage>> {
+    fn acquire(&mut self, timeout: Duration) -> Result<Option<RgbaImage>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         let acquired = unsafe {
@@ -158,5 +156,22 @@ impl DesktopStream for Duplication {
         })();
         unsafe { self.output.ReleaseFrame()? };
         frame
+    }
+}
+
+impl DesktopStream for Duplication {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<RgbaImage>> {
+        // DXGI also signals for hardware cursor movements. Yielding a capture
+        // slot for each of those skips whole refreshes during mouse drags.
+        let start = Instant::now();
+        loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining < Duration::from_millis(1) {
+                return Ok(None);
+            }
+            if let Some(frame) = self.acquire(remaining)? {
+                return Ok(Some(frame));
+            }
+        }
     }
 }

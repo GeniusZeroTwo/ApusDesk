@@ -1,6 +1,6 @@
 //! Repeatable host-to-receiver benchmark. No display, input injection or external network needed.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -10,9 +10,15 @@ use zerotwo_capture::{
 };
 use zerotwo_control::{KillSwitch, MockControlBackend};
 use zerotwo_net::{NodeIdentity, ZeroTwoEndpoint};
-use zerotwo_proto::{LiveMediaCodec, MonitorInfo, PermissionLevel, RpcRequest, UniMediaFrame};
+use zerotwo_proto::{
+    LiveMediaCodec, MediaStatsDatagram, MonitorInfo, PermissionLevel, RpcRequest, UniMediaFrame,
+};
 
-struct MovingDesktop(AtomicU8);
+struct MovingDesktop {
+    phase: AtomicU8,
+    width: u32,
+    moving: AtomicBool,
+}
 
 impl ScreenCapturer for MovingDesktop {
     fn list_monitors(&self) -> anyhow::Result<Vec<MonitorInfo>> {
@@ -20,9 +26,24 @@ impl ScreenCapturer for MovingDesktop {
     }
 
     fn capture_raw(&self, _: Option<u32>) -> anyhow::Result<(MonitorInfo, RgbaImage)> {
-        let mut image = RgbaImage::new(1280, 720);
-        let phase = self.0.fetch_add(1, Ordering::Relaxed);
-        for (y, row) in image.as_mut().chunks_exact_mut(1280 * 4).enumerate() {
+        let mut image = RgbaImage::new(self.width, self.width * 9 / 16);
+        let phase = self.phase.fetch_add(
+            u8::from(self.moving.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
+        for (y, row) in image
+            .as_mut()
+            .chunks_exact_mut(self.width as usize * 4)
+            .enumerate()
+        {
+            if self.width > 1280 {
+                // Textured scroll exercises full-viewport JPEG byte budgets.
+                for (x, run) in row.chunks_mut(32).enumerate() {
+                    let v = ((y + phase as usize * 3) / 4).wrapping_mul(73) ^ (x * 153);
+                    run.fill(v as u8);
+                }
+                continue;
+            }
             row.fill(if (y + phase as usize) % 32 < 4 {
                 30
             } else {
@@ -37,23 +58,47 @@ impl ScreenCapturer for MovingDesktop {
 #[cfg_attr(debug_assertions, ignore = "throughput benchmark; run with --release")]
 async fn sustained_motion_over_100ms_rtt() {
     // A sender serializing every frame on its ACK cannot exceed 10 fps here.
-    let fps = measure_motion(LiveMediaCodec::Jpeg, true).await;
+    let fps = measure_motion(LiveMediaCodec::Jpeg, 50, 1280).await;
     assert!(fps > 12.0, "stop-and-wait regression: {fps:.1} fps");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(debug_assertions, ignore = "throughput benchmark; run with --release")]
 async fn sustained_motion_on_loopback() {
-    let fps = measure_motion(LiveMediaCodec::Jpeg, false).await;
+    let fps = measure_motion(LiveMediaCodec::Jpeg, 0, 1280).await;
     assert!(fps > 30.0, "loopback regression: {fps:.1} fps");
     #[cfg(target_os = "macos")]
     {
-        let fps = measure_motion(LiveMediaCodec::H264AnnexB, false).await;
+        let fps = measure_motion(LiveMediaCodec::H264AnnexB, 0, 1280).await;
         assert!(fps > 30.0, "VideoToolbox regression: {fps:.1} fps");
     }
 }
 
-async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(debug_assertions, ignore = "throughput benchmark; run with --release")]
+async fn sustained_motion_over_15ms_rtt() {
+    let fps = measure_motion(LiveMediaCodec::Jpeg, 6, 1920).await;
+    assert!(fps > 30.0, "1080p motion regression: {fps:.1} fps");
+    #[cfg(target_os = "macos")]
+    {
+        let fps = measure_motion(LiveMediaCodec::H264AnnexB, 6, 1920).await;
+        assert!(fps > 30.0, "1080p VideoToolbox regression: {fps:.1} fps");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "4K throughput diagnostic; run with --release --ignored"]
+async fn large_desktop_over_15ms_rtt() {
+    let fps = measure_motion(LiveMediaCodec::Jpeg, 6, 3840).await;
+    assert!(fps > 30.0, "4K desktop motion regression: {fps:.1} fps");
+    #[cfg(target_os = "macos")]
+    {
+        let fps = measure_motion(LiveMediaCodec::H264AnnexB, 6, 3840).await;
+        assert!(fps > 30.0, "4K VideoToolbox regression: {fps:.1} fps");
+    }
+}
+
+async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64 {
     let bind = || {
         ZeroTwoEndpoint::bind_addr(
             "127.0.0.1:0".parse().unwrap(),
@@ -64,12 +109,14 @@ async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
     let host = bind();
     let host_addr = host.local_addr().unwrap();
     let fingerprint = host.identity().fingerprint_hex.clone();
+    let desktop = Arc::new(MovingDesktop {
+        phase: AtomicU8::new(0),
+        width,
+        moving: AtomicBool::new(true),
+    });
     let agent = AgentCore::new(
         AgentConfig::new("test", PermissionLevel::ObserveOnly, host_addr.port()),
-        CaptureService::new(
-            Arc::new(MovingDesktop(AtomicU8::new(0))),
-            Arc::new(DpiMapper::new()),
-        ),
+        CaptureService::new(desktop.clone(), Arc::new(DpiMapper::new())),
         Arc::new(MockControlBackend::new()),
         KillSwitch::new(),
     );
@@ -104,7 +151,7 @@ async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
                 host_addr
             };
             pending.push_back((
-                tokio::time::Instant::now() + Duration::from_millis(50),
+                tokio::time::Instant::now() + Duration::from_millis(delay_ms),
                 buf[..n].to_owned(),
                 to,
             ));
@@ -113,7 +160,7 @@ async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
     let client = bind();
     let session = client
         .connect_direct_immediate(
-            if delayed { addr } else { host_addr },
+            if delay_ms > 0 { addr } else { host_addr },
             "test",
             Some(fingerprint),
             "pacing",
@@ -126,7 +173,7 @@ async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
             enabled: true,
             monitor_id: Some(1),
             fps: 60,
-            max_dimension: 1280,
+            max_dimension: width,
             quality: 92,
             codec,
             prefer_uni_stream: true,
@@ -146,22 +193,65 @@ async fn measure_motion(codec: LiveMediaCodec, delayed: bool) -> f64 {
             if frame.is_cursor_only() || frame.stationary_sharpen {
                 continue;
             }
-            assert_eq!((frame.width, frame.height), (1280, 720));
+            if start.is_none() {
+                assert_eq!(
+                    (frame.width as u32, frame.height as u32),
+                    (width, width * 9 / 16)
+                );
+            }
             assert_eq!(frame.codec, codec, "unexpected encoder fallback");
             let elapsed = start.get_or_insert_with(Instant::now).elapsed();
             if elapsed >= Duration::from_secs(2) {
-                break frames as f64 / elapsed.as_secs_f64();
+                break (
+                    frames as f64 / elapsed.as_secs_f64(),
+                    u32::from(frame.width),
+                );
             }
             frames += 1;
         }
     };
-    let fps = tokio::time::timeout(Duration::from_secs(6), measure)
+    let (fps, motion_width) = tokio::time::timeout(Duration::from_secs(6), measure)
         .await
         .unwrap();
     eprintln!(
-        "720p {codec:?}, RTT {:?}: {fps:.1} received frames/s",
+        "{width}px {codec:?}, RTT {:?}: {fps:.1} received frames/s, motion width {motion_width}",
         session.rtt()
     );
+    if delay_ms == 0 {
+        // The first sample should already be buffered, independently of the
+        // frame sequence and any cursor datagrams.
+        let stats = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let packet = session.read_datagram().await.unwrap();
+                if let Some(stats) = MediaStatsDatagram::decode(&packet) {
+                    break stats;
+                }
+            }
+        })
+        .await
+        .expect("missing media diagnostics");
+        assert!(stats.captured > 0 && stats.encoded > 0, "{stats:?}");
+    }
+    if motion_width < width {
+        desktop.moving.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let mut stream = session.accept_uni_stream().await.unwrap();
+                let bytes = stream
+                    .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
+                    .await
+                    .unwrap();
+                let frame = UniMediaFrame::decode(&bytes).unwrap();
+                if u32::from(frame.width) == width && frame.keyframe {
+                    assert_eq!(frame.codec, codec);
+                    eprintln!("Restored {width}px keyframe after motion stopped");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stationary desktop never recovered full resolution");
+    }
     session.close("done");
     server.abort();
     relay.abort();

@@ -58,7 +58,8 @@ impl LiveCapture {
 
         let mut raw = None;
         if let Some(stream) = self.stream.as_mut() {
-            match stream.next_frame(Duration::from_millis(32)) {
+            let wait = Duration::from_millis(1000u64.div_ceil(u64::from(fps.max(1))).min(32));
+            match stream.next_frame(wait) {
                 Ok(Some(frame)) => raw = Some(frame),
                 Ok(None) => {
                     // Reuse immutable pixels for stationary refinement and keyframe

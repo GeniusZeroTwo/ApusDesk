@@ -824,6 +824,32 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
             .unwrap_or_else(|| RgbaImage::new(dst_w, dst_h));
     }
 
+    // 4K -> 1080p: a 2:1 center-aligned bilinear sample is exactly the
+    // rounded average of four adjacent pixels. No coordinate table or gather.
+    if src_w == 2 * dst_w && src_h == 2 * dst_h {
+        let stride = src_w as usize * 4;
+        for (rows, out) in src
+            .as_raw()
+            .chunks_exact(stride * 2)
+            .zip(dst_buf.chunks_exact_mut(dst_w as usize * 4))
+        {
+            let (top, bottom) = rows.split_at(stride);
+            for ((a, b), pixel) in top
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(bottom.as_chunks::<8>().0)
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                for c in 0..4 {
+                    pixel[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2)
+                        >> 2) as u8;
+                }
+            }
+        }
+        return RgbaImage::from_raw(dst_w, dst_h, dst_buf).expect("exact half-size RGBA");
+    }
+
     // Precompute horizontal sample byte offsets & 8-bit fractional weights once per frame
     let max_sx_fp = ((src_w - 1) as i64) * 256;
     let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w as usize);

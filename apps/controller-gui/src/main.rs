@@ -6,6 +6,8 @@
 //! (`zerotwo-cli mcp` in Claude / Cursor / Antigravity) share the **exact same QUIC tunnel**
 //! while the human watches at up to 60fps and retains instant Emergency Kill Switch override.
 
+mod file_drop;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
@@ -43,15 +45,17 @@ use zerotwo_net::{
     probe_mqtt_broker_rtt_ms,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorShapeDatagram,
-    DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram, KeyboardCommand,
-    LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler, MediaRect,
-    MouseButtonKind, MouseCommand, PermissionLevel, RemoteCursorShape, RpcRequest, RpcResponse,
-    SystemInfo, UniMediaFrame, seq_is_newer, seq_is_older_or_equal,
+    ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorPositionDatagram,
+    CursorShapeDatagram, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram,
+    KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler,
+    MediaRect, MediaStatsDatagram, MouseButtonKind, MouseCommand, PermissionLevel,
+    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, seq_is_newer,
+    seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
     session: ZeroTwoClientSession,
+    drops: Arc<file_drop::SessionDrops>,
     datagram_task: JoinHandle<()>,
     uni_media_task: JoinHandle<()>,
     event_poll_task: JoinHandle<()>,
@@ -470,6 +474,7 @@ struct ControllerAppState {
     live_stream_prefs: Mutex<LiveStreamPrefs>,
     media_inbox: Arc<Mutex<MediaFrameInbox>>,
     active: Mutex<Option<GuiSessionWorkers>>,
+    drop_mode: tokio::sync::watch::Sender<file_drop::Mode>,
     session_epoch: AtomicU64,
     pointer_seq: AtomicU32,
     close_to_taskbar: AtomicBool,
@@ -1033,6 +1038,7 @@ impl ControllerAppState {
             live_stream_prefs: Mutex::new(LiveStreamPrefs::default()),
             media_inbox: Arc::new(Mutex::new(MediaFrameInbox::default())),
             active: Mutex::new(None),
+            drop_mode: tokio::sync::watch::Sender::new(file_drop::Mode::Disabled),
             session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
             close_to_taskbar: AtomicBool::new(saved.close_to_taskbar),
@@ -1687,10 +1693,33 @@ fn spawn_gui_session_workers(
     let inbox_for_dgram = state.media_inbox.clone();
     let dgram_sess = session.clone();
     let dgram_app = app.clone();
+    let incoming_frames = Arc::new(AtomicU32::new(0));
+    let received = incoming_frames.clone();
     let datagram_task = tokio::spawn(async move {
         let mut reassembler = MediaFrameReassembler::new(6);
         let mut prev_drops = 0u64;
+        let mut position_seq = None;
+        let mut sampled_at = Instant::now();
         while let Ok(pkt) = dgram_sess.read_datagram().await {
+            if let Some(stats) = MediaStatsDatagram::decode(&pkt) {
+                if inbox_for_dgram.lock().active_conn_id == Some(session_conn_id) {
+                    let elapsed = sampled_at.elapsed().as_secs_f64().max(0.001);
+                    sampled_at = Instant::now();
+                    let fps =
+                        (f64::from(received.swap(0, Ordering::Relaxed)) / elapsed).round() as u8;
+                    let _ = dgram_app.emit("zerotwo://media-stats", (stats, fps));
+                }
+                continue;
+            }
+            if let Some(pos) = CursorPositionDatagram::decode(&pkt) {
+                if position_seq.is_none_or(|last| seq_is_newer(pos.seq, last))
+                    && inbox_for_dgram.lock().active_conn_id == Some(session_conn_id)
+                {
+                    position_seq = Some(pos.seq);
+                    let _ = dgram_app.emit("zerotwo://cursor-position", pos);
+                }
+                continue;
+            }
             if let Some(cur_pkt) = CursorShapeDatagram::decode(&pkt) {
                 let rtt_ms = dgram_sess.rtt().as_millis() as u64;
                 let (should_wake, _) = inbox_for_dgram.lock().push_for_conn(
@@ -1826,6 +1855,7 @@ fn spawn_gui_session_workers(
                 enqueue_uni_frame(frame, &uni_app, &uni_sess, rtt_ms);
                 continue;
             }
+            incoming_frames.fetch_add(1, Ordering::Relaxed);
             // Independent streams can finish out of order. A late full-screen
             // JPEG must not erase a newer canvas or rewind the expected ID.
             if next_expected_id
@@ -2088,6 +2118,7 @@ fn spawn_gui_session_workers(
 
     GuiSessionWorkers {
         session,
+        drops: Arc::default(),
         datagram_task,
         uni_media_task,
         event_poll_task,
@@ -3350,6 +3381,10 @@ fn main() {
             send_mouse_wheel,
             send_key_event,
             send_remote_hotkey,
+            file_drop::set_file_drop_mode,
+            file_drop::prepare_file_drag,
+            file_drop::start_file_drag,
+            file_drop::clear_file_drag,
             get_clipboard_sync_enabled,
             set_clipboard_sync_enabled,
             get_allow_remote_clipboard_pull,
@@ -3378,7 +3413,15 @@ fn main() {
             quit_application,
             set_remote_session_menu_mode,
         ])
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                file_drop::on_drop(webview.app_handle(), paths);
+            }
+        })
         .on_window_event(|window, event| match event {
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                file_drop::on_drop(window.app_handle(), paths);
+            }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 if let Some(win) = window.get_webview_window("main") {
                     let _ = win.set_background_color(Some(theme_background(*theme)));

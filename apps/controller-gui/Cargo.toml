@@ -27,3 +27,6 @@ serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 arboard.workspace = true
+tempfile.workspace = true
+# GTK 0.19 compatibility for Tauri 2.13 (not yet in drag 2.1.1).
+drag = { git = "https://github.com/crabnebula-dev/drag-rs.git", rev = "7b5a0ee94d0e7da50287e6a46fd98b8db8b2d3c1" }

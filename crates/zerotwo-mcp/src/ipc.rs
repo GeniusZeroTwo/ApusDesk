@@ -205,6 +205,12 @@ impl LocalIpcHub {
                                     }
                                 }
                             }
+                            LocalIpcRequest::ForwardRpc {
+                                request: RpcRequest::FileDrop { .. },
+                            } => LocalIpcResponse::Error {
+                                message: "File drag and drop requires an interactive GUI session"
+                                    .into(),
+                            },
                             LocalIpcRequest::ForwardRpc { request } => {
                                 let mode = *guard_slot.read();
                                 let maybe = sess_slot.read().clone().filter(|s| !s.is_closed());

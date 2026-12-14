@@ -3,6 +3,7 @@
 //! asynchronous shell execution, chunked file I/O, and 60fps QUIC Datagram desktop streaming.
 
 pub mod autohost;
+pub mod file_drop;
 
 use std::collections::VecDeque;
 use std::io::SeekFrom;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex};
@@ -35,11 +36,11 @@ use zerotwo_net::{
     is_local_virtual_overlay_ip, normalize_socket_addr,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorShapeDatagram,
-    FastPointerDatagram, ImageFormat, KeyboardCommand, LiveMediaCodec, MediaRect, MouseCommand,
-    PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN,
-    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, now_unix_ms, read_frame,
-    seq_is_newer, write_frame,
+    ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorPositionDatagram,
+    CursorShapeDatagram, FastPointerDatagram, ImageFormat, KeyboardCommand, LiveMediaCodec,
+    MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN,
+    QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo,
+    UniMediaFrame, now_unix_ms, read_frame, seq_is_newer, write_frame,
 };
 
 const MAX_EVENT_LOG: usize = 256;
@@ -162,6 +163,7 @@ pub struct AgentCore {
     next_session_id: Arc<AtomicU32>,
     overlay_tx: Arc<watch::Sender<HostOverlayState>>,
     host_endpoint: Arc<Mutex<Option<ZeroTwoEndpoint>>>,
+    drop_dir: Option<PathBuf>,
 }
 
 struct ActiveConnectionGuard {
@@ -201,6 +203,7 @@ impl AgentCore {
             next_session_id: Arc::new(AtomicU32::new(1)),
             overlay_tx: Arc::new(overlay_tx),
             host_endpoint: Arc::new(Mutex::new(None)),
+            drop_dir: dirs::download_dir().map(|p| p.join("ApusDesk")),
         }
     }
 
@@ -481,6 +484,9 @@ impl AgentCore {
         let cursor_uni_ready = first_uni_frame_opened.clone();
         let cursor_task = tokio::spawn(async move {
             let mut cursor_seq: u32 = 1;
+            let mut position_seq = 0u32;
+            let mut last_position = None;
+            let mut last_position_at = Instant::now();
             let mut prev_prefer_uni: Option<bool> = None;
             loop {
                 if cursor_conn.close_reason().is_some() {
@@ -488,6 +494,7 @@ impl AgentCore {
                 }
                 let spec = *cursor_rx.borrow_and_update();
                 if !spec.enabled || !cursor_auth.load(Ordering::Acquire) {
+                    last_position = None;
                     cursor_last_byte.store(RemoteCursorShape::WIRE_UNSPECIFIED, Ordering::Release);
                     cursor_uni_ready.store(false, Ordering::Release);
                     prev_prefer_uni = None;
@@ -518,6 +525,24 @@ impl AgentCore {
                     !spec.prefer_uni_stream || cursor_uni_ready.load(Ordering::Acquire);
                 if can_emit {
                     let cur_shape = cursor_core.control.query_cursor_shape();
+                    // Send independently of video so physical mouse movements are
+                    // visible even when the desktop is static. Refresh lost updates.
+                    if spec.prefer_uni_stream
+                        && let Some((x, y)) = cursor_core.control.cursor_position()
+                        && (last_position != Some((x, y))
+                            || last_position_at.elapsed() >= Duration::from_secs(1))
+                    {
+                        position_seq = position_seq.wrapping_add(1);
+                        let packet = CursorPositionDatagram {
+                            seq: position_seq,
+                            x,
+                            y,
+                        };
+                        if cursor_conn.send_datagram(packet.encode()).is_ok() {
+                            last_position = Some((x, y));
+                            last_position_at = Instant::now();
+                        }
+                    }
                     let cur_byte = cur_shape.to_wire_byte();
                     if cursor_last_byte.load(Ordering::Acquire) != cur_byte {
                         cursor_last_byte.store(cur_byte, Ordering::Release);
@@ -806,6 +831,7 @@ impl AgentCore {
                         &stream_tx,
                         &kf_notify,
                         &force_idr,
+                        (&mut send, &mut recv),
                     )
                     .await;
                 if is_mouse_op {
@@ -861,6 +887,7 @@ impl AgentCore {
         stream_tx: &watch::Sender<LiveStreamSpec>,
         keyframe_notify: &Notify,
         force_idr_pending: &AtomicBool,
+        streams: (&mut quinn::SendStream, &mut quinn::RecvStream),
     ) -> RpcResponse {
         // Gate all non-Authenticate calls until session is authenticated
         if let RpcRequest::Authenticate {
@@ -1109,6 +1136,18 @@ impl AgentCore {
                     source,
                 )
                 .await
+            }
+
+            RpcRequest::FileDrop { action } => {
+                if let Err(resp) =
+                    self.authorize_mutation(PermissionLevel::FullAccess, ActionSource::HumanGui)
+                {
+                    return resp;
+                }
+                match file_drop::serve(self, action, streams.0, streams.1).await {
+                    Ok(()) => RpcResponse::FileDropComplete,
+                    Err(e) => err_resp("file_drop_failed", e),
+                }
             }
 
             RpcRequest::FileRead {
@@ -1996,6 +2035,43 @@ pub fn compute_adaptive_media_policy(
     }
 }
 
+/// A low RTT does not imply that the encoder or available bandwidth can
+/// sustain full-resolution motion. Only reduce size when a busy pipeline
+/// actually misses its target; slow content alone must not trigger it.
+#[derive(Default)]
+struct MotionBudget {
+    samples: u32,
+    busy: Duration,
+    elapsed: Duration,
+}
+
+impl MotionBudget {
+    fn observe(&mut self, frame: Duration, busy: Duration, fps: u8, dimension: u32) -> Option<u32> {
+        if fps < 50 || frame > Duration::from_millis(250) {
+            *self = Self::default();
+            return None;
+        }
+        self.samples += 1;
+        self.busy += busy;
+        self.elapsed += frame;
+        if self.elapsed < Duration::from_millis(320) || self.samples < 5 {
+            return None;
+        }
+        let actual = self.samples as f64 / self.elapsed.as_secs_f64();
+        let overloaded = self.busy.as_secs_f64() > self.elapsed.as_secs_f64() * 0.72
+            && actual < f64::from(fps) * 0.88;
+        *self = Self::default();
+        if !overloaded || dimension <= 1280 {
+            return None;
+        }
+        Some(match dimension {
+            3000.. => 1920,
+            2200.. => 1600,
+            _ => 1280,
+        })
+    }
+}
+
 #[derive(Default)]
 struct InflightTracker {
     frames: AtomicU32,
@@ -2101,6 +2177,8 @@ async fn run_overlapped_uni_media_pipeline(
     let raw_ready_notify = Arc::new(Notify::new());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let idle_streak = Arc::new(AtomicU32::new(0));
+    let motion_limit = Arc::new(AtomicU32::new(u32::MAX));
+    let captured = Arc::new(AtomicU32::new(0));
     let prev_canvas: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
 
     let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(2);
@@ -2112,12 +2190,15 @@ async fn run_overlapped_uni_media_pipeline(
     let cap_ready = raw_ready_notify.clone();
     let cap_spec = spec_shared.clone();
     let cap_idle = idle_streak.clone();
+    let cap_limit = motion_limit.clone();
+    let cap_count = captured.clone();
     let cap_rtt_us = shared_rtt_us.clone();
     let cap_svc = capture;
     let spawn_ok = std::thread::Builder::new()
         .name("apus-cap".into())
         .spawn(move || {
             let mut live_capture = cap_svc.live_capture();
+            let mut previous_capture = std::sync::Weak::new();
             let mut active_max_dim: Option<u32> = None;
             let mut last_spec_max_dim: u32 = 0;
             let mut upscale_ready_ticks: u8 = 0;
@@ -2191,11 +2272,18 @@ async fn run_overlapped_uni_media_pipeline(
                     spec.monitor_id,
                     spec.fps,
                     spec.max_dimension,
-                    effective_max_dim,
+                    effective_max_dim.min(cap_limit.load(Ordering::Relaxed)),
                     want_hw_h264,
                 ) {
                     if cap_stop.load(Ordering::Acquire) {
                         break;
+                    }
+                    // A native timeout returns the cached Arc for sharpening
+                    // and PLI. Count new captures, not ticks of the poll loop.
+                    let current = Arc::downgrade(&raw_rgba);
+                    if !current.ptr_eq(&previous_capture) {
+                        cap_count.fetch_add(1, Ordering::Relaxed);
+                        previous_capture = current;
                     }
                     let superseded = cap_latest.lock().replace(raw_rgba);
                     if let Some(old_arc) = superseded
@@ -2305,14 +2393,21 @@ async fn run_overlapped_uni_media_pipeline(
     let enc_frame_seq = frame_seq;
     let enc_ctrl = control;
     let enc_last_cursor = last_sent_cursor;
+    let enc_limit = motion_limit.clone();
     let encoder_handle = tokio::spawn(async move {
         let hw_encoder: Arc<Mutex<Option<Box<dyn HardwareVideoEncoder>>>> =
             Arc::new(Mutex::new(None));
         let mut pending_sharpen_mask: u64 = 0;
         let mut stationary_h264_pframes: u8 = 0;
         let mut last_motion_at = tokio::time::Instant::now();
+        let mut budget = MotionBudget::default();
+        let mut sample_start = Instant::now();
+        let mut encoded = 0u32;
+        let mut encoding = Duration::ZERO;
+        let mut blocked = Duration::ZERO;
 
         loop {
+            let started = Instant::now();
             if enc_conn.close_reason().is_some() {
                 break;
             }
@@ -2361,6 +2456,8 @@ async fn run_overlapped_uni_media_pipeline(
                 }
             };
 
+            let waited = started.elapsed();
+            blocked += waited;
             let cur_arc = loop {
                 let notified = enc_ready.notified();
                 if let Some(img) = enc_latest.lock().take() {
@@ -2388,8 +2485,10 @@ async fn run_overlapped_uni_media_pipeline(
                 shape
             };
             let force_idr = enc_force_idr.swap(false, Ordering::AcqRel);
-            let settled =
-                last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
+            // Don't send a large JPEG refinement at the temporary size just
+            // before the full-resolution keyframe replaces it.
+            let settled = enc_limit.load(Ordering::Relaxed) == u32::MAX
+                && last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
             let cur_pending_sharpen = if force_idr { 0 } else { pending_sharpen_mask };
             let cur_h264_p = if force_idr {
                 0
@@ -2398,6 +2497,7 @@ async fn run_overlapped_uni_media_pipeline(
             };
             let next_fid = enc_frame_seq.load(Ordering::Relaxed);
 
+            let encode_start = Instant::now();
             let uni_res = tokio::task::spawn_blocking(move || -> Result<Option<UniEncodeStep>> {
                 let want_hw_h264 = matches!(
                     spec.codec,
@@ -2661,10 +2761,29 @@ async fn run_overlapped_uni_media_pipeline(
             })
             .await;
 
+            let encode_time = encode_start.elapsed();
+            let since_motion = last_motion_at.elapsed();
+            if matches!(&uni_res, Ok(Ok(None))) && since_motion >= Duration::from_millis(350) {
+                enc_limit.store(u32::MAX, Ordering::Relaxed);
+                budget = MotionBudget::default();
+            }
             match uni_res {
                 Ok(Ok(Some(step))) => {
+                    encoding += encode_time;
+                    encoded += 1;
                     if step.had_motion {
                         last_motion_at = tokio::time::Instant::now();
+                        let (w, h) = step.candidate_canvas.dimensions();
+                        if force_idr {
+                            budget = MotionBudget::default();
+                        } else if let Some(limit) = budget.observe(
+                            since_motion,
+                            waited + encode_time,
+                            policy.effective_fps,
+                            w.max(h),
+                        ) {
+                            enc_limit.fetch_min(limit, Ordering::Relaxed);
+                        }
                     }
                     pending_sharpen_mask = step.pending_sharpen;
                     stationary_h264_pframes = step.h264_pframes;
@@ -2694,6 +2813,24 @@ async fn run_overlapped_uni_media_pipeline(
                     enc_idle.fetch_add(1, Ordering::Relaxed);
                     drop(inflight_guard);
                 }
+            }
+            let elapsed = sample_start.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let rate = |count| (f64::from(count) / elapsed.as_secs_f64()).round() as u8;
+                let avg = |duration: Duration| {
+                    (duration.as_secs_f64() * 1000.0 / f64::from(encoded.max(1))).round() as u16
+                };
+                let stats = MediaStatsDatagram {
+                    captured: rate(captured.swap(0, Ordering::Relaxed)),
+                    encoded: rate(encoded),
+                    encode_ms: avg(encoding),
+                    blocked_ms: avg(blocked),
+                };
+                let _ = enc_conn.send_datagram(stats.encode());
+                sample_start = Instant::now();
+                encoded = 0;
+                encoding = Duration::ZERO;
+                blocked = Duration::ZERO;
             }
         }
     });
@@ -2726,6 +2863,7 @@ async fn run_overlapped_uni_media_pipeline(
                     break;
                 }
                 *spec_shared.lock() = next_spec;
+                motion_limit.store(u32::MAX, Ordering::Relaxed);
                 *prev_canvas.lock() = None;
                 idle_streak.store(0, Ordering::Relaxed);
                 media_force_idr.store(true, Ordering::Release);
@@ -2739,6 +2877,22 @@ async fn run_overlapped_uni_media_pipeline(
 mod tests {
     use super::*;
     use crate::autohost::{PersistedMeshSettings, load_mesh_settings_from, save_mesh_settings_to};
+
+    #[test]
+    fn motion_budget_only_downscales_sustained_encoder_or_transport_pressure() {
+        let mut budget = MotionBudget::default();
+        let ms = Duration::from_millis;
+        for _ in 0..60 {
+            assert_eq!(budget.observe(ms(33), ms(4), 60, 3840), None);
+        }
+        for _ in 0..60 {
+            assert_eq!(budget.observe(ms(33), ms(32), 30, 3840), None);
+        }
+        assert!((0..12).any(|_| budget.observe(ms(33), ms(30), 60, 3840) == Some(1920)));
+        for _ in 0..60 {
+            assert_eq!(budget.observe(ms(33), ms(31), 60, 1280), None);
+        }
+    }
 
     #[test]
     fn adaptive_media_policy_covers_ack_delay_and_restores_full_sharp_quality() {

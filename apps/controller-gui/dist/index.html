@@ -37,7 +37,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <div id="app-version-label" class="nav-version-tag">v0.7.7</div>
+        <div id="app-version-label" class="nav-version-tag">v0.7.8</div>
       </div>
     </nav>
 
@@ -276,7 +276,7 @@
 
         <section class="settings-card">
           <h2>默认远控画质与画面显示比例</h2>
-          <p class="card-sub" style="margin-bottom:14px;">默认启用原画直出 + 静止帧 Q97 超清文字增强，连接后也可随时在顶部悬浮栏中实时调整</p>
+          <p class="card-sub" style="margin-bottom:14px;">选择 60 帧时，持续滚动或拖动遇到性能瓶颈会临时降低分辨率，画面静止后自动恢复清晰度。</p>
           <div class="settings-grid-5">
             <div class="input-group">
               <label class="field-label" for="preset-viewmode-select">默认画面比例模式</label>
@@ -299,7 +299,7 @@
             <div class="input-group">
               <label class="field-label" for="preset-res-select">最大画面分辨率</label>
               <select id="preset-res-select">
-                <option value="3840" selected>原画直出 (不缩放最清晰)</option>
+                <option value="3840" selected>原画（最高 4K）</option>
                 <option value="1920">1080P 全高清</option>
                 <option value="1280">720P 均衡省流</option>
                 <option value="960">960p 极速低带宽</option>
@@ -318,7 +318,7 @@
               <select id="preset-fps-select">
                 <option value="15">15 帧 (省流流畅)</option>
                 <option value="30">30 帧 (均衡)</option>
-                <option value="60" selected>60 帧 (电竞级低延迟)</option>
+                <option value="60" selected>60 帧 (流畅优先)</option>
               </select>
             </div>
           </div>
@@ -330,6 +330,16 @@
             </div>
             <label class="switch">
               <input type="checkbox" id="settings-auto-fit-window-check" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="form-row">
+            <div>
+              <label class="form-title" for="settings-remote-cursor-check">显示远程鼠标</label>
+              <div class="form-desc">显示被控端的鼠标位置并同步指针样式。关闭后只显示本机指针，不影响键鼠控制。</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="settings-remote-cursor-check" checked />
               <span class="slider"></span>
             </label>
           </div>
@@ -458,7 +468,7 @@
 
   <!-- ==================== 状态 2：连接后 100% 沉浸式纯净远程桌面 ==================== -->
   <section id="session-view" class="session-stage hidden">
-    <!-- 顶部边缘自动收起式悬浮控制栏 (可左右拖动 / 自动贴顶隐藏 / 零遮挡) -->
+    <!-- 顶部居中、自动收起的远控工具栏 -->
     <div id="floating-hud" class="floating-hud">
       <!-- 收起态：贴顶微型胶囊 -->
       <button id="hud-mini-tab" class="hud-mini-tab" title="移入或点击展开远控工具栏">
@@ -470,8 +480,7 @@
 
       <!-- 展开态：紧凑玻璃工具条 -->
       <div id="hud-bar" class="hud-bar">
-        <div id="hud-drag-handle" class="hud-drag-handle" title="按住左右拖动悬浮栏位置">
-          <span class="grip">⋮⋮</span>
+        <div class="hud-connection">
           <span id="status-badge" class="hud-dot-ok"></span>
           <strong id="path-badge" class="hud-host">已连接</strong>
         </div>
@@ -533,6 +542,10 @@
               <input type="checkbox" id="auto-fit-window-check" />
               <span>连接时自动贴合窗口比例</span>
             </label>
+            <label class="pop-check-row" for="hud-remote-cursor-check">
+              <input type="checkbox" id="hud-remote-cursor-check" checked />
+              <span>显示远程鼠标</span>
+            </label>
           </div>
         </div>
 
@@ -551,7 +564,7 @@
             <div class="pop-row">
               <label>最大分辨率</label>
               <select id="res-select">
-                <option value="3840" selected>原画直出 (不缩放最清晰)</option>
+                <option value="3840" selected>原画（最高 4K）</option>
                 <option value="1920">1080P 全高清</option>
                 <option value="1280">720P 均衡省流</option>
                 <option value="960">960p 极速低带宽</option>
@@ -570,7 +583,7 @@
               <select id="fps-select">
                 <option value="15">15 帧 (省流)</option>
                 <option value="30">30 帧 (均衡)</option>
-                <option value="60" selected>60 帧 (极速)</option>
+                <option value="60" selected>60 帧 (流畅优先)</option>
               </select>
             </div>
             <label class="pop-check-row" for="sharpen-canvas-check">
@@ -602,6 +615,27 @@
               <input type="checkbox" id="hud-mac-cmd-ctrl-check" checked />
               <span>Mac ⌘ 键智能映射远端 Ctrl</span>
             </label>
+          </div>
+        </div>
+
+        <div class="hud-Menu-wrap">
+          <button id="hud-drop-btn" class="hud-btn" title="文件拖放方向">拖放: 单向 ▾</button>
+          <div id="hud-drop-popover" class="hud-popover hud-view-popover hidden">
+            <div class="pop-section-title">文件拖放 · 需要完全控制权限</div>
+            <div class="view-mode-list">
+              <button class="view-mode-opt" data-drop-mode="to_remote">
+                <span class="vm-main">仅拖入被控端<span class="vm-check">✓</span></span>
+                <span class="vm-desc">从任一边拖入窗口，保存到被控端「下载 / ApusDesk」</span>
+              </button>
+              <button class="view-mode-opt" data-drop-mode="both">
+                <span class="vm-main">双向拖放<span class="vm-check">✓</span></span>
+                <span class="vm-desc">也可按住被控端文件，从窗口四边拖到本机文件夹</span>
+              </button>
+              <button class="view-mode-opt" data-drop-mode="disabled">
+                <span class="vm-main">禁止拖放<span class="vm-check">✓</span></span>
+              </button>
+            </div>
+            <button id="prepare-copied-files" class="pop-action-btn hidden">取回被控端已复制的文件</button>
           </div>
         </div>
 
@@ -646,10 +680,16 @@
 
         <button id="kill-switch-btn" class="hud-btn hud-btn-warn" title="紧急冻结 AI 操作 (Ctrl+Alt+Esc)">急停 AI</button>
 
-        <button id="hud-pin-btn" class="hud-btn hud-icon-only" title="固定悬浮栏（默认移开鼠标自动收起为顶部细条）">📌</button>
+        <button id="hud-pin-btn" class="hud-btn hud-icon-only" title="切换工具栏常驻显示或自动收起">📌</button>
 
         <button id="disconnect-btn" class="hud-btn hud-btn-danger" title="断开当前远程桌面返回主界面">断开</button>
       </div>
+    </div>
+
+    <div id="file-drop-hint" class="hidden"></div>
+    <div id="file-drag-tray" class="hidden">
+      <button id="file-drag-ready" class="hud-btn"></button>
+      <button id="file-drag-close" class="hud-btn" aria-label="清除暂存文件">×</button>
     </div>
 
     <!-- 断线自动重连悬浮遮罩（保持当前桌面画面与全屏状态不退出） -->
@@ -670,6 +710,9 @@
       <div class="canvas-wrap" id="canvas-wrap">
         <canvas id="desktop-canvas" width="1280" height="800"></canvas>
         <canvas id="overlay-canvas" class="hidden" width="1280" height="800"></canvas>
+        <svg id="remote-pointer" class="hidden" width="18" height="23" viewBox="0 0 18 23" aria-hidden="true">
+          <path d="M1 1L16 13H10L14 20L10 22L6 14L1 19Z" fill="#1677ed" stroke="white" stroke-width="1.5" stroke-linejoin="round"/>
+        </svg>
       </div>
     </div>
   </section>

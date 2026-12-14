@@ -780,6 +780,19 @@ pub enum KeyboardCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropFile {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DropAction {
+    Upload(Vec<DropFile>),
+    TakeDrag,
+    CopiedFiles,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum RpcRequest {
     Authenticate {
@@ -833,6 +846,10 @@ pub enum RpcRequest {
         max_output_bytes: Option<usize>,
         #[serde(default)]
         source: ActionSource,
+    },
+    /// Dedicated bidirectional stream: manifest, ready, raw bytes, completion.
+    FileDrop {
+        action: DropAction,
     },
     FileRead {
         path: String,
@@ -938,6 +955,10 @@ pub enum RpcResponse {
         timed_out: bool,
         truncated: bool,
     },
+    FileDropReady {
+        files: Vec<DropFile>,
+    },
+    FileDropComplete,
     FileData {
         bytes: Vec<u8>,
         total_size: u64,
@@ -981,6 +1002,41 @@ pub enum RpcResponse {
 pub const DGRAM_TAG_MEDIA_CHUNK: u8 = 0x01;
 pub const DGRAM_TAG_FAST_POINTER: u8 = 0x02;
 pub const DGRAM_TAG_CURSOR_SHAPE: u8 = 0x03;
+pub const DGRAM_TAG_CURSOR_POSITION: u8 = 0x04;
+pub const DGRAM_TAG_MEDIA_STATS: u8 = 0x05;
+
+/// One sample per second, independent of the video frame sequence.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MediaStatsDatagram {
+    pub captured: u8,
+    pub encoded: u8,
+    pub encode_ms: u16,
+    pub blocked_ms: u16,
+}
+
+impl MediaStatsDatagram {
+    pub fn encode(self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(7);
+        buf.put_u8(DGRAM_TAG_MEDIA_STATS);
+        buf.put_u8(self.captured);
+        buf.put_u8(self.encoded);
+        buf.put_u16(self.encode_ms);
+        buf.put_u16(self.blocked_ms);
+        buf.freeze()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        let &[DGRAM_TAG_MEDIA_STATS, captured, encoded, a, b, c, d] = buf else {
+            return None;
+        };
+        Some(Self {
+            captured,
+            encoded,
+            encode_ms: u16::from_be_bytes([a, b]),
+            blocked_ms: u16::from_be_bytes([c, d]),
+        })
+    }
+}
 
 /// 15-byte compact wire header prepended to QUIC Datagrams for low-latency media frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1258,6 +1314,36 @@ impl FastPointerDatagram {
             monitor_id: u32::from_be_bytes(buf[5..9].try_into().ok()?),
             logical_x: i32::from_be_bytes(buf[9..13].try_into().ok()?),
             logical_y: i32::from_be_bytes(buf[13..17].try_into().ok()?),
+        })
+    }
+}
+
+/// Host-to-viewer telemetry only, distinct from mouse input packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CursorPositionDatagram {
+    pub seq: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl CursorPositionDatagram {
+    pub fn encode(self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(13);
+        buf.put_u8(DGRAM_TAG_CURSOR_POSITION);
+        buf.put_u32(self.seq);
+        buf.put_i32(self.x);
+        buf.put_i32(self.y);
+        buf.freeze()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != 13 || buf[0] != DGRAM_TAG_CURSOR_POSITION {
+            return None;
+        }
+        Some(Self {
+            seq: u32::from_be_bytes(buf[1..5].try_into().ok()?),
+            x: i32::from_be_bytes(buf[5..9].try_into().ok()?),
+            y: i32::from_be_bytes(buf[9..13].try_into().ok()?),
         })
     }
 }
@@ -1727,6 +1813,20 @@ mod tests {
         spoof.extend_from_slice(&[1, 2, 3, 4]);
         assert!(MediaDatagramHeader::decode(&spoof).is_none());
         assert!(reassembler.push_datagram(&spoof).is_none());
+    }
+
+    #[test]
+    fn cursor_position_is_distinct_from_input_and_supports_negative_origins() {
+        let pos = CursorPositionDatagram {
+            seq: u32::MAX,
+            x: -1920,
+            y: -35,
+        };
+        let raw = pos.encode();
+        assert_eq!(CursorPositionDatagram::decode(&raw), Some(pos));
+        assert!(FastPointerDatagram::decode(&raw).is_none());
+        assert!(CursorShapeDatagram::decode(&raw).is_none());
+        assert!(CursorPositionDatagram::decode(&raw[..12]).is_none());
     }
 
     #[test]
