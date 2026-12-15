@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use parking_lot::{Mutex, RwLock};
@@ -19,8 +20,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zerotwo_net::{ZeroTwoClientSession, constant_time_eq_hex};
 use zerotwo_proto::{
-    ActionSource, CandidateKind, LocalIpcRequest, LocalIpcResponse, RpcRequest, RpcResponse,
-    read_frame, write_frame,
+    ActionSource, CandidateKind, LocalIpcRequest, LocalIpcResponse, MediaPipeline,
+    MediaStatsDatagram, PerformanceSnapshot, RenderStats, RpcRequest, RpcResponse, read_frame,
+    write_frame,
 };
 
 use crate::security::{classify_high_risk_mcp_request, is_blocked_in_controller_observe_only};
@@ -82,6 +84,12 @@ pub fn default_hub_descriptor_path() -> PathBuf {
 
 /// Abstract RPC client backend used by `ZeroTwoMcpServer` (either direct P2P QUIC or shared Local IPC Hub).
 pub trait RemoteBackend: Send + Sync + 'static {
+    fn performance(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PerformanceSnapshot>> + Send + '_>> {
+        Box::pin(async { Err(anyhow!("performance metrics unavailable for this backend")) })
+    }
+
     fn call_rpc<'a>(
         &'a self,
         req: RpcRequest,
@@ -105,6 +113,15 @@ impl DirectQuicBackend {
 }
 
 impl RemoteBackend for DirectQuicBackend {
+    fn performance(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PerformanceSnapshot>> + Send + '_>> {
+        Box::pin(async {
+            anyhow::ensure!(!self.session.is_closed(), "QUIC session closed");
+            Ok(SessionMetrics::default().snapshot(&self.session))
+        })
+    }
+
     fn call_rpc<'a>(
         &'a self,
         req: RpcRequest,
@@ -113,11 +130,42 @@ impl RemoteBackend for DirectQuicBackend {
     }
 }
 
+/// Independent clocks: packet loss must not make frozen agent metrics look
+/// current just because the WebView is still reporting paints (or vice versa).
+#[derive(Default)]
+struct SessionMetrics {
+    media: Option<(Instant, (MediaStatsDatagram, u8))>,
+    pipeline: Option<(Instant, MediaPipeline)>,
+    render: Option<(Instant, RenderStats)>,
+}
+
+impl SessionMetrics {
+    fn snapshot(&self, session: &ZeroTwoClientSession) -> PerformanceSnapshot {
+        fn fresh<T: Clone>(sample: &Option<(Instant, T)>) -> Option<T> {
+            sample
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(3))
+                .map(|(_, value)| value.clone())
+        }
+        let (media, received_fps) = fresh(&self.media).unzip();
+        PerformanceSnapshot {
+            path: session.winning_candidate().kind.display_label(),
+            rtt_ms: session.rtt().as_secs_f64() * 1000.0,
+            received_bytes: session.connection().stats().udp_rx.bytes,
+            media,
+            received_fps,
+            pipeline: fresh(&self.pipeline),
+            render: fresh(&self.render),
+        }
+    }
+}
+
 /// Local IPC Hub Server that multiplexes an active `ZeroTwoClientSession` (which can be dynamically
 /// connected/reconnected by the Tauri v2 GUI!) to local MCP bridge clients.
 #[derive(Clone)]
 pub struct LocalIpcHub {
     active_session: Arc<RwLock<Option<ZeroTwoClientSession>>>,
+    metrics: Arc<Mutex<SessionMetrics>>,
     guard_mode: Arc<RwLock<McpControllerGuardMode>>,
     approval_cb: Arc<RwLock<Option<McpApprovalCallback>>>,
     ipc_token: String,
@@ -151,6 +199,8 @@ impl LocalIpcHub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let sess_for_loop = active_session.clone();
+        let metrics = Arc::new(Mutex::new(SessionMetrics::default()));
+        let metrics_for_loop = metrics.clone();
         let guard_for_loop = guard_mode.clone();
         let approval_for_loop = approval_cb.clone();
         let expected_tok = ipc_token.clone();
@@ -158,6 +208,7 @@ impl LocalIpcHub {
         let listener_task = tokio::spawn(async move {
             while let Ok((mut stream, _peer)) = listener.accept().await {
                 let sess_slot = sess_for_loop.clone();
+                let metrics_slot = metrics_for_loop.clone();
                 let guard_slot = guard_for_loop.clone();
                 let approval_slot = approval_for_loop.clone();
                 let tok = expected_tok.clone();
@@ -187,6 +238,23 @@ impl LocalIpcHub {
                         }
 
                         let reply = match env.request {
+                            LocalIpcRequest::GetPerformance => {
+                                let session = sess_slot.read();
+                                if *guard_slot.read() == McpControllerGuardMode::Disabled {
+                                    LocalIpcResponse::Error {
+                                        message: "Controller MCP disabled".into(),
+                                    }
+                                } else if let Some(s) = session.as_ref().filter(|s| !s.is_closed())
+                                {
+                                    LocalIpcResponse::Performance {
+                                        snapshot: Box::new(metrics_slot.lock().snapshot(s)),
+                                    }
+                                } else {
+                                    LocalIpcResponse::Error {
+                                        message: "No active remote desktop session".into(),
+                                    }
+                                }
+                            }
                             LocalIpcRequest::GetStatus => {
                                 let maybe = sess_slot.read().clone().filter(|s| !s.is_closed());
                                 if let Some(s) = maybe {
@@ -323,6 +391,7 @@ impl LocalIpcHub {
 
         let hub = Self {
             active_session,
+            metrics,
             guard_mode,
             approval_cb,
             ipc_token,
@@ -337,8 +406,34 @@ impl LocalIpcHub {
     }
 
     pub fn set_session(&self, session: Option<ZeroTwoClientSession>) {
-        *self.active_session.write() = session;
+        {
+            let mut slot = self.active_session.write();
+            *slot = session;
+            *self.metrics.lock() = SessionMetrics::default();
+        }
         let _ = self.write_descriptor();
+    }
+
+    fn update_metrics(&self, id: usize, update: impl FnOnce(&mut SessionMetrics)) {
+        let active = self.active_session.read();
+        if active
+            .as_ref()
+            .is_some_and(|s| s.connection().stable_id() == id)
+        {
+            update(&mut self.metrics.lock());
+        }
+    }
+
+    pub fn record_media(&self, id: usize, stats: MediaStatsDatagram, fps: u8) {
+        self.update_metrics(id, |m| m.media = Some((Instant::now(), (stats, fps))));
+    }
+
+    pub fn record_pipeline(&self, id: usize, pipeline: MediaPipeline) {
+        self.update_metrics(id, |m| m.pipeline = Some((Instant::now(), pipeline)));
+    }
+
+    pub fn record_render(&self, id: usize, render: RenderStats) {
+        self.update_metrics(id, |m| m.render = Some((Instant::now(), render)));
     }
 
     pub fn set_guard_mode(&self, mode: McpControllerGuardMode) {
@@ -578,6 +673,18 @@ impl LocalIpcBackend {
 }
 
 impl RemoteBackend for LocalIpcBackend {
+    fn performance(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PerformanceSnapshot>> + Send + '_>> {
+        Box::pin(async move {
+            match self.exchange_ipc(LocalIpcRequest::GetPerformance).await? {
+                LocalIpcResponse::Performance { snapshot } => Ok(*snapshot),
+                LocalIpcResponse::Error { message } => Err(anyhow!(message)),
+                _ => Err(anyhow!("unexpected performance response")),
+            }
+        })
+    }
+
     fn call_rpc<'a>(
         &'a self,
         req: RpcRequest,

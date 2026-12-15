@@ -25,8 +25,7 @@ pub(super) struct Duplication {
     output: IDXGIOutputDuplication,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    staging: Option<ID3D11Texture2D>,
-    size: (u32, u32),
+    readback: Readback,
 }
 
 impl Duplication {
@@ -71,16 +70,28 @@ impl Duplication {
                         output,
                         device,
                         context: context.context("missing D3D11 context")?,
-                        staging: None,
-                        size: (0, 0),
+                        readback: Readback::default(),
                     });
                 }
             }
         }
         bail!("display not attached to a DXGI adapter")
     }
+}
 
-    fn readback(&mut self, source: &ID3D11Texture2D) -> Result<RgbaImage> {
+#[derive(Default)]
+pub(super) struct Readback {
+    staging: Option<ID3D11Texture2D>,
+    size: (u32, u32),
+}
+
+impl Readback {
+    pub(super) fn copy(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+    ) -> Result<RgbaImage> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
         let (w, h) = (desc.Width, desc.Height);
@@ -94,10 +105,7 @@ impl Duplication {
             desc.BindFlags = 0;
             desc.MiscFlags = 0;
             let mut texture = None;
-            unsafe {
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?
-            };
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
             self.staging = texture;
             self.size = (w, h);
         }
@@ -106,17 +114,16 @@ impl Duplication {
         let mut pixels = take_pooled_rgba_buffer(row_bytes * h as usize);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            self.context.CopyResource(texture, source);
-            self.context
-                .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.CopyResource(texture, source);
+            context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData.cast::<u8>();
             if base.is_null()
                 || !base.cast::<u32>().is_aligned()
                 || pitch < row_bytes
-                || pitch % 4 != 0
+                || !pitch.is_multiple_of(4)
             {
-                self.context.Unmap(texture, 0);
+                context.Unmap(texture, 0);
                 bail!("invalid mapped desktop surface");
             }
             // Map guarantees h rows of BGRA pixels, with possible driver
@@ -125,11 +132,13 @@ impl Duplication {
                 let src = std::slice::from_raw_parts(base.add(y * pitch).cast::<u32>(), w as usize);
                 bgra_words_to_rgba_bytes(src, row);
             }
-            self.context.Unmap(texture, 0);
+            context.Unmap(texture, 0);
         }
         RgbaImage::from_raw(w, h, pixels).context("invalid desktop dimensions")
     }
+}
 
+impl Duplication {
     fn acquire(&mut self, timeout: Duration) -> Result<Option<RgbaImage>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
@@ -152,7 +161,9 @@ impl Duplication {
             let texture = resource
                 .context("missing desktop resource")?
                 .cast::<ID3D11Texture2D>()?;
-            self.readback(&texture).map(Some)
+            self.readback
+                .copy(&self.device, &self.context, &texture)
+                .map(Some)
         })();
         unsafe { self.output.ReleaseFrame()? };
         frame

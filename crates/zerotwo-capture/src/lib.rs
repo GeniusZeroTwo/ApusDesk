@@ -7,7 +7,11 @@ pub mod h264_macos;
 #[cfg(any(windows, test))]
 mod h264_windows;
 mod live;
-pub use live::{DesktopStream, LiveCapture};
+pub use live::{DesktopStream, LiveCapture, LiveFrame};
+#[cfg(windows)]
+mod win_wgc;
+#[cfg(windows)]
+pub use win_wgc::GpuFrame;
 #[cfg(target_os = "windows")]
 mod win_dxgi;
 pub mod win_fast_gdi;
@@ -147,6 +151,10 @@ pub struct CapturedFrame {
 /// Trait abstracting raw screen capture so headless unit/integration tests can run deterministically
 /// even when OS GUI Screen Recording permissions are unavailable.
 pub trait ScreenCapturer: Send + Sync + 'static {
+    #[cfg(windows)]
+    fn supports_wgc(&self) -> bool {
+        false
+    }
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>>;
     fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)>;
     /// Open a per-session change-driven source on the capture thread, if supported.
@@ -227,6 +235,10 @@ impl NativeScreenCapturer {
 }
 
 impl ScreenCapturer for NativeScreenCapturer {
+    #[cfg(windows)]
+    fn supports_wgc(&self) -> bool {
+        true
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn open_stream(
         &self,
@@ -508,9 +520,29 @@ impl CaptureService {
         fast_downscale: bool,
         even_dimensions: bool,
     ) -> RgbaImage {
-        let max_dim = max_dimension.clamp(128, 7680);
         let (orig_w, orig_h) = raw_rgba.dimensions();
+        let (target_w, target_h) =
+            Self::target_size(orig_w, orig_h, max_dimension, even_dimensions);
+        if target_w != orig_w || target_h != orig_h {
+            let out = if fast_downscale {
+                image::imageops::resize(&raw_rgba, target_w, target_h, FilterType::Nearest)
+            } else {
+                fast_bilinear_resize_rgba(&raw_rgba, target_w, target_h)
+            };
+            win_fast_gdi::recycle_rgba_buffer(raw_rgba.into_raw());
+            out
+        } else {
+            raw_rgba
+        }
+    }
 
+    fn target_size(
+        orig_w: u32,
+        orig_h: u32,
+        max_dimension: u32,
+        even_dimensions: bool,
+    ) -> (u32, u32) {
+        let max_dim = max_dimension.clamp(128, 7680);
         let (mut target_w, mut target_h) = if orig_w > max_dim || orig_h > max_dim {
             let scale = (max_dim as f64 / orig_w.max(orig_h) as f64).min(1.0);
             (
@@ -526,17 +558,7 @@ impl CaptureService {
             target_h = (target_h & !1).max(64);
         }
 
-        if target_w != orig_w || target_h != orig_h {
-            let out = if fast_downscale {
-                image::imageops::resize(&raw_rgba, target_w, target_h, FilterType::Nearest)
-            } else {
-                fast_bilinear_resize_rgba(&raw_rgba, target_w, target_h)
-            };
-            win_fast_gdi::recycle_rgba_buffer(raw_rgba.into_raw());
-            out
-        } else {
-            raw_rgba
-        }
+        (target_w, target_h)
     }
 
     /// Capture a screenshot for AI MCP vision (`update_ai_dpi_mapper = true`) or human live desktop preview (`false`).
@@ -722,6 +744,14 @@ impl CaptureService {
 /// Pluggable trait for native GPU hardware video encoders (`VideoToolbox` H.264/HEVC on macOS,
 /// `MediaFoundation` NVENC/QSV/AMF on Windows) emitting Annex-B bitstream packets for `WebCodecs`.
 pub trait HardwareVideoEncoder: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn encode_live_frame(&mut self, frame: &LiveFrame) -> Result<(bool, Vec<u8>)> {
+        match frame {
+            LiveFrame::Rgba(image) => self.encode_shared_frame(image),
+            #[cfg(windows)]
+            LiveFrame::Nv12(_) => Err(anyhow!("GPU texture input unsupported")),
+        }
+    }
     fn codec(&self) -> LiveMediaCodec;
     fn force_keyframe(&self);
     fn set_max_bitrate_bps(&mut self, _max_bps: Option<u32>) {}

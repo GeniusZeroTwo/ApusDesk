@@ -156,6 +156,8 @@
     framesThisSec: 0,
     motionFramesThisSec: 0,
     mediaStats: null,
+    pipeline: null,
+    decoderFallback: null,
     latestRttMs: null,
     latestCodecLabel: "",
     aiTarget: null,
@@ -1969,6 +1971,15 @@
     state.mediaWakeupPending = false;
     state.lastRenderedFrameId = null;
     state.mediaStats = null;
+    state.pipeline = null;
+    state.decoderFallback = null;
+    state.latestCodecLabel = "";
+    state.framesThisSec = state.motionFramesThisSec = 0;
+    fpsSampleAt = performance.now();
+    el("codec-metric").textContent = "—";
+    el("codec-metric").title = "";
+    el("codec-metric").classList.remove("fallback");
+    el("pipeline-details").textContent = "等待视频统计…";
     state.hasRenderedFrame = false;
     state.h264AwaitingKeyframe = true;
     state.lastH264FrameId = null;
@@ -2540,7 +2551,10 @@
   };
   el("monitor-select").addEventListener("change", onQualityChange);
   el("quality-select").addEventListener("change", onQualityChange);
-  el("codec-select").addEventListener("change", onQualityChange);
+  el("codec-select").addEventListener("change", () => {
+    state.decoderFallback = null;
+    onQualityChange();
+  });
   el("fps-select").addEventListener("change", onQualityChange);
   el("res-select").addEventListener("change", onQualityChange);
 
@@ -2660,7 +2674,8 @@
           if (state.hwConsecutiveErrors >= 3 && el("codec-select").value === "h264_annex_b") {
             state.hwConsecutiveErrors = 0;
             el("codec-select").value = "jpeg";
-            pushAuditLine("被控端未启用 H.264 硬件编码，已自动切换至 JPEG 低延迟流");
+            state.decoderFallback = "主控端 WebCodecs 连续解码失败，已切换至 JPEG";
+            pushAuditLine(state.decoderFallback);
             onQualityChange();
             return;
           }
@@ -2679,6 +2694,7 @@
       console.warn("WebCodecs configure fallback:", e);
       closeHardwareDecoder();
       if (el("codec-select").value === "h264_annex_b") {
+        state.decoderFallback = "主控端无法初始化 H.264 解码器，已切换至 JPEG";
         el("codec-select").value = "jpeg";
         onQualityChange();
       }
@@ -2928,6 +2944,9 @@
     resetFileDrag();
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaStats = null;
+    state.pipeline = null;
+    state.framesThisSec = state.motionFramesThisSec = 0;
+    fpsSampleAt = performance.now();
     closeHardwareDecoder();
     const { remote_addr, path_label, rtt_ms } = event.payload;
     state.lastRenderedFrameId = null;
@@ -3154,10 +3173,14 @@
   listen("zerotwo://media-stats", ({ payload: [stats, incoming] }) => {
     if (state.connected) state.mediaStats = { ...stats, incoming, at: performance.now() };
   });
+  listen("zerotwo://media-pipeline", ({ payload }) => {
+    if (state.connected) state.pipeline = { ...payload, at: performance.now() };
+  });
   let fpsSampleAt = performance.now();
   setInterval(() => {
     const now = performance.now();
     const seconds = (now - fpsSampleAt) / 1000;
+    if (seconds < 0.5) return;
     fpsSampleAt = now;
     const count = Math.round(state.framesThisSec / seconds);
     const received = Math.round(state.motionFramesThisSec / seconds);
@@ -3168,7 +3191,24 @@
     const stages = s && now - s.at < 3000
       ? `采集 ${s.captured} · 编码 ${s.encoded} · 接收 ${s.incoming} · 平均编码 ${s.encode_ms} ms · 等待发送 ${s.blocked_ms} ms\n`
       : "";
-    el("fps-metric").title = `目标 ${el("fps-select").value} FPS · ${desktopPresenter.sourceWidth()} × ${desktopPresenter.sourceHeight()}\n${stages}送入渲染 ${received} FPS · 绘制 ${count} FPS`;
+    const pipeline = state.pipeline && now - state.pipeline.at < 3000 ? state.pipeline : null;
+    const decoderFallback = el("codec-select").value === "h264_annex_b" && !("VideoDecoder" in window)
+      ? "主控端不支持 WebCodecs，已使用 JPEG" : state.decoderFallback;
+    const reason = [pipeline?.fallback_reason, decoderFallback].filter(Boolean).join("；");
+    const details = [
+      pipeline ? `采集：${pipeline.capture}\n编码器：${pipeline.encoder}\n转换：${pipeline.conversion}` : "暂无被控端编码器统计",
+      reason ? `回退：${reason}` : "",
+    ].filter(Boolean).join("\n");
+    el("codec-metric").title = details;
+    el("codec-metric").classList.toggle("fallback", Boolean(reason));
+    if (el("pipeline-details").textContent !== details) el("pipeline-details").textContent = details;
+    const stats = {
+      target_fps: Number(el("fps-select").value), submitted_fps: received, drawn_fps: count,
+      width: desktopPresenter.sourceWidth() || 0, height: desktopPresenter.sourceHeight() || 0,
+      codec: state.latestCodecLabel, decoder_fallback: decoderFallback,
+    };
+    invoke("report_render_stats", { stats }).catch(() => {});
+    el("fps-metric").title = `目标 ${stats.target_fps} FPS · ${stats.width} × ${stats.height}\n${stages}送入渲染 ${received} FPS · 绘制 ${count} FPS\n${details}`;
     const fpsText =
       count > 0
         ? `${count} FPS`

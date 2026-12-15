@@ -3,7 +3,7 @@
 //! - Direct Virtual Overlay IP dialing (`connect_direct`)
 //! - TLS 1.3 Certificate Fingerprint Pinning & Constant-Time Token Authentication
 //! - Local IPC Session Bridge Hub (`LocalIpcHub` <-> `LocalIpcBackend`)
-//! - Official `rmcp` MCP JSON-RPC 2.0 protocol (`initialize`, `tools/list`, all 12 `tools/call` tools)
+//! - Official `rmcp` MCP JSON-RPC 2.0 protocol (`initialize`, `tools/list`, `tools/call`)
 //! - Retina 2x & Negative-Offset Multi-Monitor DPI Coordinate Auto-Mapping
 //! - Chinese/Unicode Keyboard Input, Async Shell Timeout/Truncation/Kill-Switch Abort, Chunked File I/O
 //! - 60fps QUIC Datagram Live Desktop Streaming + FastPointerDatagram Out-of-Order Filtering
@@ -61,7 +61,7 @@ async fn recv_jsonrpc_for_id<R: AsyncBufReadExt + Unpin>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_e2e_serverless_rendezvous_ipc_hub_and_all_12_mcp_tools() {
+async fn full_e2e_serverless_rendezvous_ipc_hub_and_all_mcp_tools() {
     // 1. Setup Controlled Agent with dual synthetic monitors (Retina 2x primary + Left 4K negative offset)
     let agent_identity = NodeIdentity::generate().unwrap();
     let agent_ep =
@@ -195,9 +195,78 @@ async fn full_e2e_serverless_rendezvous_ipc_hub_and_all_12_mcp_tools() {
         .expect("tools array");
     assert_eq!(
         tools.len(),
-        12,
-        "all 12 ZeroTwo MCP tools must be registered"
+        13,
+        "all 13 ZeroTwo MCP tools must be registered"
     );
+
+    let id = quic_session.connection().stable_id();
+    hub.record_media(
+        id,
+        zerotwo_proto::MediaStatsDatagram {
+            captured: 60,
+            encoded: 58,
+            encode_ms: 5,
+            blocked_ms: 2,
+        },
+        57,
+    );
+    hub.record_pipeline(
+        id,
+        zerotwo_proto::MediaPipeline {
+            capture: "Windows Graphics Capture".into(),
+            encoder: "Test MFT".into(),
+            conversion: "CPU RGBA → NV12".into(),
+            fallback_reason: Some("MFT texture input unavailable".into()),
+        },
+    );
+    hub.record_render(
+        id,
+        zerotwo_proto::RenderStats {
+            target_fps: 60,
+            submitted_fps: 56,
+            drawn_fps: 55,
+            width: 1920,
+            height: 1080,
+            codec: "H.264".into(),
+            decoder_fallback: None,
+        },
+    );
+    hub.record_media(
+        id.wrapping_add(1),
+        zerotwo_proto::MediaStatsDatagram {
+            captured: 0,
+            encoded: 0,
+            encode_ms: 0,
+            blocked_ms: 0,
+        },
+        0,
+    );
+    let performance = json!({ "jsonrpc":"2.0", "id":101, "method":"tools/call",
+        "params":{"name":"performance_stats","arguments":{}} });
+    hub.set_guard_mode(McpControllerGuardMode::ObserveOnly);
+    send_jsonrpc_line(&mut write_half, &performance).await;
+    let perf = recv_jsonrpc_for_id(&mut reader, 101).await;
+    let stats: Value =
+        serde_json::from_str(perf["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stats["media"]["captured"], 60);
+    assert_eq!(stats["media"]["encoded"], 58);
+    assert_eq!(stats["received_fps"], 57);
+    assert_eq!(stats["render"]["drawn_fps"], 55);
+    assert_eq!(stats["pipeline"]["encoder"], "Test MFT");
+    assert!(stats["pipeline"]["fallback_reason"].is_string());
+    assert!(stats["rtt_ms"].is_number());
+    hub.set_guard_mode(McpControllerGuardMode::Disabled);
+    send_jsonrpc_line(&mut write_half, &performance).await;
+    let disabled = recv_jsonrpc_for_id(&mut reader, 101).await;
+    assert_eq!(disabled["result"]["isError"], true);
+    hub.set_guard_mode(McpControllerGuardMode::FullTrusted);
+    hub.set_session(None);
+    hub.set_session(Some(quic_session.clone()));
+    send_jsonrpc_line(&mut write_half, &performance).await;
+    let fresh = recv_jsonrpc_for_id(&mut reader, 101).await;
+    let stats: Value =
+        serde_json::from_str(fresh["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(stats["media"].is_null() && stats["pipeline"].is_null() && stats["render"].is_null());
 
     // 6. Tool 1: `system_info`
     send_jsonrpc_line(

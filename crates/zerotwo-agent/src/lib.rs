@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Notify, mpsc, watch};
 use zerotwo_capture::{
-    ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, RgbaImage, balance_motion_rects,
+    ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, LiveFrame, balance_motion_rects,
     compute_rgba_frame_hash, create_hardware_h264_encoder, detect_dirty_tile_mask,
     encode_rgba_rects_parallel, is_hardware_h264_available, merge_tile_mask_to_rects,
     split_fullscreen_into_parallel_bands, tighten_dirty_rects_mcu_aligned,
@@ -39,9 +39,9 @@ use zerotwo_net::{
 use zerotwo_proto::{
     ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorPositionDatagram,
     CursorShapeDatagram, FastPointerDatagram, ImageFormat, KeyboardCommand, LiveMediaCodec,
-    MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN,
-    QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo,
-    UniMediaFrame, now_unix_ms, read_frame, seq_is_newer, write_frame,
+    MediaPipeline, MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel,
+    QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest,
+    RpcResponse, SystemInfo, UniMediaFrame, now_unix_ms, read_frame, seq_is_newer, write_frame,
 };
 
 const MAX_EVENT_LOG: usize = 256;
@@ -126,7 +126,7 @@ impl EventRing {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct LiveStreamSpec {
     enabled: bool,
     monitor_id: Option<u32>,
@@ -2135,8 +2135,14 @@ struct UniEncodeStep {
     had_motion: bool,
     pending_sharpen: u64,
     h264_pframes: u8,
-    candidate_canvas: Arc<RgbaImage>,
+    candidate_canvas: LiveFrame,
     wire_bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct EncoderFallback {
+    texture: Option<String>,
+    hardware: Option<String>,
 }
 
 struct PipelineCleanupGuard {
@@ -2197,7 +2203,9 @@ async fn run_overlapped_uni_media_pipeline(
     let idle_streak = Arc::new(AtomicU32::new(0));
     let motion_limit = Arc::new(AtomicU32::new(u32::MAX));
     let captured = Arc::new(AtomicU32::new(0));
-    let prev_canvas: Arc<Mutex<Option<Arc<RgbaImage>>>> = Arc::new(Mutex::new(None));
+    let prev_canvas: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
+    let fallback = Arc::new(Mutex::new(EncoderFallback::default()));
+    let cap_fallback = fallback.clone();
 
     let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(2);
 
@@ -2216,7 +2224,7 @@ async fn run_overlapped_uni_media_pipeline(
         .name("apus-cap".into())
         .spawn(move || {
             let mut live_capture = cap_svc.live_capture();
-            let mut previous_capture = std::sync::Weak::new();
+            let mut previous_capture: Option<LiveFrame> = None;
             let mut active_max_dim: Option<u32> = None;
             let mut last_spec_max_dim: u32 = 0;
             let mut upscale_ready_ticks: u8 = 0;
@@ -2286,29 +2294,40 @@ async fn run_overlapped_uni_media_pipeline(
                     LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                 );
 
-                if let Ok(raw_rgba) = live_capture.capture(
+                let allow_gpu = want_hw_h264
+                    && cap_fallback.lock().texture.is_none()
+                    && is_hardware_h264_available();
+                if let Ok(pixels) = live_capture.capture_live(
                     spec.monitor_id,
                     spec.fps,
                     spec.max_dimension,
                     effective_max_dim.min(cap_limit.load(Ordering::Relaxed)),
                     want_hw_h264,
                     spec.hide_cursor,
+                    allow_gpu,
                 ) {
                     if cap_stop.load(Ordering::Acquire) {
                         break;
                     }
                     // A native timeout returns the cached Arc for sharpening
                     // and PLI. Count new captures, not ticks of the poll loop.
-                    let current = Arc::downgrade(&raw_rgba);
-                    if !current.ptr_eq(&previous_capture) {
-                        cap_count.fetch_add(1, Ordering::Relaxed);
-                        previous_capture = current;
-                    }
-                    let superseded = cap_latest.lock().replace((raw_rgba, spec.hide_cursor));
-                    if let Some((old_arc, _)) = superseded
-                        && let Ok(owned) = Arc::try_unwrap(old_arc)
+                    if previous_capture
+                        .as_ref()
+                        .is_none_or(|p| !p.same_frame(&pixels))
                     {
-                        recycle_rgba_buffer(owned.into_raw());
+                        cap_count.fetch_add(1, Ordering::Relaxed);
+                        if let Some(old) = previous_capture.replace(pixels.clone()) {
+                            old.recycle();
+                        }
+                    }
+                    let superseded = cap_latest.lock().replace((
+                        pixels,
+                        spec,
+                        live_capture.backend,
+                        live_capture.fallback.clone(),
+                    ));
+                    if let Some((old, ..)) = superseded {
+                        old.recycle();
                     }
                     cap_ready.notify_one();
                 } else {
@@ -2477,7 +2496,7 @@ async fn run_overlapped_uni_media_pipeline(
 
             let waited = started.elapsed();
             blocked += waited;
-            let (cur_arc, captured_hidden) = loop {
+            let (pixels, captured_spec, backend, capture_error) = loop {
                 let notified = enc_ready.notified();
                 if let Some(img) = enc_latest.lock().take() {
                     break img;
@@ -2492,12 +2511,14 @@ async fn run_overlapped_uni_media_pipeline(
             // forced keyframe for the new cursor policy.
             let (spec, force_idr) = {
                 let current = enc_spec.lock();
-                if captured_hidden != current.hide_cursor {
+                if captured_spec != *current {
                     continue;
                 }
                 (*current, enc_force_idr.swap(false, Ordering::AcqRel))
             };
             let enc_slot = hw_encoder.clone();
+            let errors = fallback.clone();
+            let gpu_input = pixels.is_gpu();
             let prev_slot = enc_prev.clone();
             let ctrl_for_kf = enc_ctrl.clone();
             let last_cur_for_kf = enc_last_cursor.clone();
@@ -2529,40 +2550,48 @@ async fn run_overlapped_uni_media_pipeline(
                     spec.codec,
                     LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                 );
-                let (img_w, img_h) = cur_arc.dimensions();
+                let (img_w, img_h) = pixels.dimensions();
                 let prev_opt = prev_slot.lock().clone();
 
                 let mut is_reset = force_idr
-                    || prev_opt
-                        .as_ref()
-                        .is_none_or(|p| p.dimensions() != (img_w, img_h));
+                    || prev_opt.as_ref().is_none_or(|p| {
+                        p.dimensions() != (img_w, img_h) || p.is_gpu() != gpu_input
+                    });
                 let dirty_mask = if is_reset {
                     ALL_DIRTY_TILES_MASK
                 } else if let Some(prev) = prev_opt.as_ref() {
-                    if Arc::ptr_eq(prev, &cur_arc) {
+                    if prev.same_frame(&pixels) {
                         0
-                    } else if want_hw_h264 && enc_slot.lock().is_some() {
+                    } else if let (Some(prev), Some(cur_arc)) = (prev.rgba(), pixels.rgba()) {
                         // Video uses a single full-frame reference. Stop at the
                         // first change instead of walking all 48 bitmap tiles.
-                        if prev.as_raw() == cur_arc.as_raw() {
-                            0
+                        if want_hw_h264 && enc_slot.lock().is_some() {
+                            if prev.as_raw() == cur_arc.as_raw() {
+                                0
+                            } else {
+                                ALL_DIRTY_TILES_MASK
+                            }
                         } else {
-                            ALL_DIRTY_TILES_MASK
+                            detect_dirty_tile_mask(prev, cur_arc)
                         }
                     } else {
-                        detect_dirty_tile_mask(prev, &cur_arc)
+                        ALL_DIRTY_TILES_MASK
                     }
                 } else {
                     ALL_DIRTY_TILES_MASK
                 };
 
                 // 1. Hardware H.264 over reliable QUIC Unidirectional Stream (zero lost P-frames!)
+                if gpu_input && errors.lock().texture.is_some() {
+                    return Ok(None);
+                }
                 if want_hw_h264 && (enc_slot.lock().is_some() || is_hardware_h264_available()) {
                     let mut enc_guard = enc_slot.lock();
-                    if enc_guard.is_none()
-                        && let Ok(enc) = create_hardware_h264_encoder()
-                    {
-                        *enc_guard = Some(enc);
+                    if enc_guard.is_none() {
+                        match create_hardware_h264_encoder() {
+                            Ok(enc) => *enc_guard = Some(enc),
+                            Err(e) => errors.lock().hardware = Some(format!("{e:#}")),
+                        }
                     }
                     if let Some(enc) = enc_guard.as_mut() {
                         enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
@@ -2572,15 +2601,15 @@ async fn run_overlapped_uni_media_pipeline(
                         } else if next_p < 3 {
                             next_p += 1;
                         } else {
-                            if let Ok(owned) = Arc::try_unwrap(cur_arc) {
-                                recycle_rgba_buffer(owned.into_raw());
-                            }
+                            pixels.recycle();
                             return Ok(None);
                         }
                         if is_reset {
                             enc.force_keyframe();
                         }
-                        if let Ok((is_kf, annex_b)) = enc.encode_shared_frame(&cur_arc) {
+                        let packet = enc.encode_live_frame(&pixels);
+                        if let Ok((is_kf, annex_b)) = packet {
+                            errors.lock().hardware = None;
                             let frame = UniMediaFrame {
                                 frame_id: next_fid,
                                 codec: enc.codec(),
@@ -2602,9 +2631,15 @@ async fn run_overlapped_uni_media_pipeline(
                                 had_motion: dirty_mask != 0,
                                 pending_sharpen: 0,
                                 h264_pframes: next_p,
-                                candidate_canvas: cur_arc,
+                                candidate_canvas: pixels,
                                 wire_bytes: frame.encode(),
                             }));
+                        } else if let Err(e) = packet {
+                            if gpu_input {
+                                errors.lock().texture = Some(format!("D3D11 → MFT: {e:#}"));
+                            } else {
+                                errors.lock().hardware = Some(format!("H.264: {e:#}"));
+                            }
                         }
                         // The controller may still be waiting for a video frame.
                         // A partial bitmap cannot safely reference that canvas.
@@ -2613,9 +2648,27 @@ async fn run_overlapped_uni_media_pipeline(
                     *enc_guard = None;
                 } else {
                     *enc_slot.lock() = None;
+                    if want_hw_h264 {
+                        errors
+                            .lock()
+                            .hardware
+                            .get_or_insert_with(|| "H.264 hardware unavailable".into());
+                    } else {
+                        errors.lock().hardware = None;
+                    }
                 }
 
                 // 2. Multi-Core Parallel SIMD Dirty-Rect & 4-Band JPEG / Lossless WebP Pipeline
+                let Some(cur_arc) = pixels.rgba() else {
+                    // The failed GPU picture cannot serve as a bitmap reference.
+                    // Request CPU pixels from WGC and bootstrap a new stream.
+                    errors
+                        .lock()
+                        .texture
+                        .get_or_insert_with(|| "MFT texture input unavailable".into());
+                    *prev_slot.lock() = None;
+                    return Ok(None);
+                };
                 let (img_fmt, wire_codec) = match spec.codec {
                     LiveMediaCodec::Webp => (ImageFormat::Webp, LiveMediaCodec::Webp),
                     _ => (ImageFormat::Jpeg, LiveMediaCodec::Jpeg),
@@ -2631,7 +2684,7 @@ async fn run_overlapped_uni_media_pipeline(
                     };
                     let bands =
                         split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
-                    let out_rects = encode_rgba_rects_parallel(&cur_arc, &bands, img_fmt, init_q)?;
+                    let out_rects = encode_rgba_rects_parallel(cur_arc, &bands, img_fmt, init_q)?;
                     let frame = UniMediaFrame {
                         frame_id: next_fid,
                         codec: wire_codec,
@@ -2647,7 +2700,7 @@ async fn run_overlapped_uni_media_pipeline(
                         had_motion: true,
                         pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
                         h264_pframes: 0,
-                        candidate_canvas: cur_arc,
+                        candidate_canvas: pixels,
                         wire_bytes: frame.encode(),
                     }));
                 }
@@ -2663,7 +2716,7 @@ async fn run_overlapped_uni_media_pipeline(
                         let bands =
                             split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
                         let out_rects =
-                            encode_rgba_rects_parallel(&cur_arc, &bands, img_fmt, motion_q)?;
+                            encode_rgba_rects_parallel(cur_arc, &bands, img_fmt, motion_q)?;
                         let frame = UniMediaFrame {
                             frame_id: next_fid,
                             codec: wire_codec,
@@ -2679,7 +2732,7 @@ async fn run_overlapped_uni_media_pipeline(
                             had_motion: true,
                             pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
                             h264_pframes: 0,
-                            candidate_canvas: cur_arc,
+                            candidate_canvas: pixels,
                             wire_bytes: frame.encode(),
                         }));
                     }
@@ -2696,8 +2749,9 @@ async fn run_overlapped_uni_media_pipeline(
 
                     // A scrolling window can span many tiles while leaving broad
                     // unchanged borders. Trim those too, keeping coarse sharpen debt.
-                    let tile_rects = if let Some(prev) = prev_opt.as_ref() {
-                        let tight = tighten_dirty_rects_mcu_aligned(prev, &cur_arc, &coarse_rects);
+                    let tile_rects = if let Some(prev) = prev_opt.as_ref().and_then(LiveFrame::rgba)
+                    {
+                        let tight = tighten_dirty_rects_mcu_aligned(prev, cur_arc, &coarse_rects);
                         if tight.is_empty() {
                             coarse_rects
                         } else {
@@ -2709,7 +2763,7 @@ async fn run_overlapped_uni_media_pipeline(
 
                     let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
                     let out_rects =
-                        encode_rgba_rects_parallel(&cur_arc, &tile_rects, img_fmt, patch_q)?;
+                        encode_rgba_rects_parallel(cur_arc, &tile_rects, img_fmt, patch_q)?;
                     let frame = UniMediaFrame {
                         frame_id: next_fid,
                         codec: wire_codec,
@@ -2725,7 +2779,7 @@ async fn run_overlapped_uni_media_pipeline(
                         had_motion: true,
                         pending_sharpen: next_sharpen,
                         h264_pframes: 0,
-                        candidate_canvas: cur_arc,
+                        candidate_canvas: pixels,
                         wire_bytes: frame.encode(),
                     }));
                 }
@@ -2754,7 +2808,7 @@ async fn run_overlapped_uni_media_pipeline(
                     // JPEG, holding up the next motion frame on the encoder.
                     let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
                     let out_rects = encode_rgba_rects_parallel(
-                        &cur_arc,
+                        cur_arc,
                         &tile_rects,
                         img_fmt,
                         policy.stationary_sharpen_quality,
@@ -2774,20 +2828,18 @@ async fn run_overlapped_uni_media_pipeline(
                         had_motion: false,
                         pending_sharpen: remaining_mask,
                         h264_pframes: 0,
-                        candidate_canvas: cur_arc,
+                        candidate_canvas: pixels,
                         wire_bytes: frame.encode(),
                     }));
                 }
 
-                if let Ok(owned) = Arc::try_unwrap(cur_arc) {
-                    recycle_rgba_buffer(owned.into_raw());
-                }
+                pixels.recycle();
                 Ok(None)
             })
             .await;
 
             let encode_time = encode_start.elapsed();
-            if enc_spec.lock().hide_cursor != spec.hide_cursor {
+            if *enc_spec.lock() != spec {
                 // The new policy requires a fresh keyframe even if this
                 // encode completed after the controller switched modes.
                 enc_force_idr.store(true, Ordering::Release);
@@ -2819,10 +2871,8 @@ async fn run_overlapped_uni_media_pipeline(
                     pending_sharpen_mask = step.pending_sharpen;
                     stationary_h264_pframes = step.h264_pframes;
                     let old_prev = enc_prev.lock().replace(step.candidate_canvas);
-                    if let Some(old_arc) = old_prev
-                        && let Ok(owned) = Arc::try_unwrap(old_arc)
-                    {
-                        recycle_rgba_buffer(owned.into_raw());
+                    if let Some(old) = old_prev {
+                        old.recycle();
                     }
                     enc_idle.store(0, Ordering::Relaxed);
                     enc_frame_seq.fetch_add(1, Ordering::Relaxed);
@@ -2858,6 +2908,42 @@ async fn run_overlapped_uni_media_pipeline(
                     blocked_ms: avg(blocked),
                 };
                 let _ = enc_conn.send_datagram(stats.encode());
+                let name = hw_encoder.lock().as_ref().map(|enc| enc.name().to_owned());
+                let conversion = if name.is_none() {
+                    "CPU"
+                } else if gpu_input {
+                    "D3D11 BGRA → NV12"
+                } else if cfg!(windows) {
+                    "CPU RGBA → NV12"
+                } else {
+                    "RGBA"
+                };
+                let encoder = name.unwrap_or_else(|| match spec.codec {
+                    LiveMediaCodec::Webp => "WebP".into(),
+                    _ => "JPEG".into(),
+                });
+                let errors = fallback.lock();
+                let video = matches!(
+                    spec.codec,
+                    LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                );
+                let reasons = [
+                    capture_error,
+                    errors.hardware.clone(),
+                    video.then(|| errors.texture.clone()).flatten(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                let _ = enc_conn.send_datagram(
+                    MediaPipeline {
+                        capture: backend.into(),
+                        encoder,
+                        conversion: conversion.into(),
+                        fallback_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+                    }
+                    .encode(),
+                );
                 sample_start = Instant::now();
                 encoded = 0;
                 encoding = Duration::ZERO;

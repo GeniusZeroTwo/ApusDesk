@@ -1717,6 +1717,7 @@ fn spawn_gui_session_workers(
 
     let inbox_for_dgram = state.media_inbox.clone();
     let dgram_sess = session.clone();
+    let metrics_hub = hub.clone();
     let dgram_app = app.clone();
     let incoming_frames = Arc::new(AtomicU32::new(0));
     let received = incoming_frames.clone();
@@ -1726,12 +1727,20 @@ fn spawn_gui_session_workers(
         let mut position_seq = None;
         let mut sampled_at = Instant::now();
         while let Ok(pkt) = dgram_sess.read_datagram().await {
+            if let Some(pipeline) = zerotwo_proto::MediaPipeline::decode(&pkt) {
+                if inbox_for_dgram.lock().active_conn_id == Some(session_conn_id) {
+                    metrics_hub.record_pipeline(session_conn_id, pipeline.clone());
+                    let _ = dgram_app.emit("zerotwo://media-pipeline", pipeline);
+                }
+                continue;
+            }
             if let Some(stats) = MediaStatsDatagram::decode(&pkt) {
                 if inbox_for_dgram.lock().active_conn_id == Some(session_conn_id) {
                     let elapsed = sampled_at.elapsed().as_secs_f64().max(0.001);
                     sampled_at = Instant::now();
                     let fps =
                         (f64::from(received.swap(0, Ordering::Relaxed)) / elapsed).round() as u8;
+                    metrics_hub.record_media(session_conn_id, stats, fps);
                     let _ = dgram_app.emit("zerotwo://media-stats", (stats, fps));
                 }
                 continue;
@@ -2961,6 +2970,18 @@ async fn request_keyframe(state: State<'_, Arc<ControllerAppState>>) -> Result<(
 }
 
 #[tauri::command]
+fn report_render_stats(
+    state: State<'_, Arc<ControllerAppState>>,
+    stats: zerotwo_proto::RenderStats,
+) {
+    if let Ok(session) = state.current_session()
+        && let Some(hub) = state.ipc_hub.lock().as_ref()
+    {
+        hub.record_render(session.connection().stable_id(), stats);
+    }
+}
+
+#[tauri::command]
 async fn update_stream_quality(
     state: State<'_, Arc<ControllerAppState>>,
     monitor_id: Option<u32>,
@@ -3409,6 +3430,7 @@ fn main() {
             request_keyframe,
             set_kill_switch,
             update_stream_quality,
+            report_render_stats,
             toggle_fullscreen,
             set_fullscreen_mode,
             fit_window_to_remote,

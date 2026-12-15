@@ -1,8 +1,8 @@
 //! Hardware MFTs (Intel, NVIDIA, AMD) are asynchronous COM objects. Keep their
 //! complete lifecycle on one MTA thread; Tokio's blocking pool can move between
-//! calls. Only shared RGBA storage and owned Annex-B bytes cross that boundary.
+//! calls. Inputs are shared pixels or an immutable D3D11 NV12 surface.
 use super::{Headers, write_nv12};
-use crate::{HardwareVideoEncoder, LiveMediaCodec, RgbaImage};
+use crate::{HardwareVideoEncoder, LiveFrame, LiveMediaCodec, RgbaImage};
 use anyhow::{Context, Result, bail, ensure};
 use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
 use parking_lot::Mutex;
@@ -19,6 +19,7 @@ use std::{
 };
 use windows::{
     Win32::{
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::*,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     },
@@ -35,10 +36,19 @@ pub fn available() -> bool {
 
 type Packet = (bool, Vec<u8>);
 struct Request {
-    image: Arc<RgbaImage>,
+    image: LiveFrame,
     bitrate: u32,
     force: bool,
-    reply: SyncSender<Result<Packet>>,
+    reply: SyncSender<Result<(Packet, Arc<str>)>>,
+}
+
+impl Request {
+    fn device(&self) -> Option<&ID3D11Device> {
+        match &self.image {
+            LiveFrame::Nv12(frame) => Some(&frame.device),
+            LiveFrame::Rgba(_) => None,
+        }
+    }
 }
 
 pub struct Encoder {
@@ -46,6 +56,7 @@ pub struct Encoder {
     force: AtomicBool,
     cap: Option<u32>,
     first: bool,
+    name: Arc<str>,
 }
 
 impl Encoder {
@@ -64,7 +75,10 @@ impl Encoder {
                         }
                         let mf = platform.as_ref().unwrap();
                         let size = job.image.dimensions();
-                        if session.as_ref().is_some_and(|s| s.size != size) {
+                        if session
+                            .as_ref()
+                            .is_some_and(|s| s.size != size || s.device.as_ref() != job.device())
+                        {
                             session = None;
                         }
                         if let Some(s) = &mut session {
@@ -79,8 +93,9 @@ impl Encoder {
                         // or the first real low-latency encode fails.
                         let mut last_error = anyhow::anyhow!("no hardware NV12/H.264 MFT");
                         for activate in mf.devices()? {
-                            let opened = Session::open(mf, activate, size, job.bitrate)
-                                .and_then(|mut s| s.encode(mf, &job).map(|pkt| (s, pkt)));
+                            let opened =
+                                Session::open(mf, activate, size, job.bitrate, job.device())
+                                    .and_then(|mut s| s.encode(mf, &job).map(|pkt| (s, pkt)));
                             match opened {
                                 Ok((s, pkt)) => {
                                     session = Some(s);
@@ -91,6 +106,8 @@ impl Encoder {
                         }
                         Err(last_error)
                     })();
+                    let result =
+                        result.map(|packet| (packet, session.as_ref().unwrap().name.clone()));
                     let failed = result.is_err();
                     if job.reply.send(result).is_err() || failed {
                         break;
@@ -102,11 +119,16 @@ impl Encoder {
             force: AtomicBool::new(true),
             cap: None,
             first: true,
+            name: "Media Foundation".into(),
         })
     }
 }
 
 impl HardwareVideoEncoder for Encoder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn codec(&self) -> LiveMediaCodec {
         LiveMediaCodec::H264AnnexB
     }
@@ -124,6 +146,10 @@ impl HardwareVideoEncoder for Encoder {
     }
 
     fn encode_shared_frame(&mut self, image: &Arc<RgbaImage>) -> Result<Packet> {
+        self.encode_live_frame(&LiveFrame::Rgba(image.clone()))
+    }
+
+    fn encode_live_frame(&mut self, image: &LiveFrame) -> Result<Packet> {
         let (w, h) = image.dimensions();
         ensure!(
             (64..=7680).contains(&w) && (64..=7680).contains(&h) && (w | h) & 1 == 0,
@@ -147,10 +173,14 @@ impl HardwareVideoEncoder for Encoder {
             .map_err(|_| anyhow::anyhow!("hardware worker unavailable"))
             .and_then(|_| rx.recv_timeout(timeout).context("hardware encoder stalled"))
             .and_then(|packet| packet);
-        if result.is_err() {
+        // A driver may support hardware encoding from system memory only.
+        // Let this session retry CPU input before applying the global backoff.
+        if result.is_err() && !image.is_gpu() {
             *RETRY_AT.lock() = Some(Instant::now() + Duration::from_secs(30));
         }
-        result
+        let (packet, name) = result?;
+        self.name = name;
+        Ok(packet)
     }
 }
 
@@ -160,6 +190,9 @@ type Startup = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type Shutdown = unsafe extern "system" fn() -> HRESULT;
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 type Buffer = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
+type CreateManager = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
+type WrapTexture =
+    unsafe extern "system" fn(*const GUID, *mut c_void, u32, i32, *mut *mut c_void) -> HRESULT;
 type Enumerate = unsafe extern "system" fn(
     GUID,
     u32,
@@ -170,7 +203,7 @@ type Enumerate = unsafe extern "system" fn(
 ) -> HRESULT;
 
 struct Platform {
-    _dll: Library,
+    dll: Library,
     shutdown: Shutdown,
     enumerate: Enumerate,
     media_type: Create,
@@ -194,7 +227,7 @@ impl Platform {
                 return Err(e.into());
             }
             Ok(Self {
-                _dll: dll,
+                dll,
                 shutdown,
                 enumerate,
                 media_type,
@@ -252,6 +285,39 @@ impl Platform {
         }
     }
 
+    fn attach_device(
+        &self,
+        transform: &IMFTransform,
+        device: &ID3D11Device,
+    ) -> Result<IMFDXGIDeviceManager> {
+        unsafe {
+            let create = self
+                .dll
+                .get::<CreateManager>(b"MFCreateDXGIDeviceManager")?;
+            let mut token = 0;
+            let mut raw = ptr::null_mut();
+            create(&mut token, &mut raw).ok()?;
+            let manager = IMFDXGIDeviceManager::from_raw(raw);
+            manager.ResetDevice(device, token)?;
+            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            Ok(manager)
+        }
+    }
+
+    fn texture_sample(&self, texture: &ID3D11Texture2D, len: u32) -> Result<IMFSample> {
+        unsafe {
+            let wrap = self.dll.get::<WrapTexture>(b"MFCreateDXGISurfaceBuffer")?;
+            let mut raw = ptr::null_mut();
+            wrap(&ID3D11Texture2D::IID, texture.as_raw(), 0, 0, &mut raw).ok()?;
+            let buffer = IMFMediaBuffer::from_raw(raw);
+            buffer.SetCurrentLength(len)?;
+            (self.sample)(&mut raw).ok()?;
+            let sample = IMFSample::from_raw(raw);
+            sample.AddBuffer(&buffer)?;
+            Ok(sample)
+        }
+    }
+
     fn alloc(&self, size: u32) -> Result<(IMFSample, IMFMediaBuffer)> {
         unsafe {
             let mut raw = ptr::null_mut();
@@ -288,6 +354,9 @@ struct Session {
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
+    name: Arc<str>,
+    _manager: Option<IMFDXGIDeviceManager>,
+    device: Option<ID3D11Device>,
     input: u32,
     output: u32,
     credits: u32,
@@ -298,9 +367,27 @@ struct Session {
 }
 
 impl Session {
-    fn open(mf: &Platform, device: IMFActivate, size: (u32, u32), bitrate: u32) -> Result<Self> {
-        let activation = Activation(device);
+    fn open(
+        mf: &Platform,
+        activate: IMFActivate,
+        size: (u32, u32),
+        bitrate: u32,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self> {
+        let activation = Activation(activate);
         unsafe {
+            let mut label = [0u16; 256];
+            let mut chars = 0;
+            let name = if activation
+                .0
+                .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut label, Some(&mut chars))
+                .is_ok()
+                && chars > 0
+            {
+                String::from_utf16_lossy(&label[..chars as usize]).into()
+            } else {
+                Arc::from("Media Foundation hardware MFT")
+            };
             let transform: IMFTransform = activation.0.ActivateObject()?;
             let attrs = transform.GetAttributes()?;
             let events = if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
@@ -310,6 +397,18 @@ impl Session {
                 None
             };
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            let manager = if let Some(device) = device {
+                ensure!(
+                    attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
+                    "MFT does not support D3D11 surfaces"
+                );
+                Some(
+                    mf.attach_device(&transform, device)
+                        .context("MFT D3D11 device manager")?,
+                )
+            } else {
+                None
+            };
             let codec = transform.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec {
                 // Driver support for individual properties varies.
@@ -339,6 +438,9 @@ impl Session {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 _activation: activation,
+                name,
+                _manager: manager,
+                device: device.cloned(),
                 transform,
                 events,
                 codec,
@@ -410,16 +512,21 @@ impl Session {
     fn encode(&mut self, mf: &Platform, job: &Request) -> Result<Packet> {
         let (w, h) = self.size;
         let len = w * h * 3 / 2;
-        let (sample, buffer) = mf.alloc(len)?;
         unsafe {
             let mut data = ptr::null_mut();
-            buffer.Lock(&mut data, None, None)?;
-            write_nv12(
-                &job.image,
-                std::slice::from_raw_parts_mut(data, len as usize),
-            );
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(len)?;
+            let sample = match &job.image {
+                LiveFrame::Nv12(frame) => mf
+                    .texture_sample(&frame.texture, len)
+                    .context("MFCreateDXGISurfaceBuffer")?,
+                LiveFrame::Rgba(image) => {
+                    let (sample, buffer) = mf.alloc(len)?;
+                    buffer.Lock(&mut data, None, None)?;
+                    write_nv12(image, std::slice::from_raw_parts_mut(data, len as usize));
+                    buffer.Unlock()?;
+                    buffer.SetCurrentLength(len)?;
+                    sample
+                }
+            };
             let pts = self.index * 10_000_000 / 60;
             sample.SetSampleTime(pts)?;
             sample.SetSampleDuration((self.index + 1) * 10_000_000 / 60 - pts)?;

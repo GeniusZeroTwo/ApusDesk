@@ -277,17 +277,31 @@ async fn measure_region(
     if delay_ms == 0 {
         // The first sample should already be buffered, independently of the
         // frame sequence and any cursor datagrams.
-        let stats = tokio::time::timeout(Duration::from_secs(1), async {
+        let (stats, pipeline) = tokio::time::timeout(Duration::from_secs(1), async {
+            let (mut stats, mut pipeline) = (None, None);
             loop {
                 let packet = session.read_datagram().await.unwrap();
-                if let Some(stats) = MediaStatsDatagram::decode(&packet) {
-                    break stats;
+                if let Some(sample) = MediaStatsDatagram::decode(&packet) {
+                    stats = Some(sample);
+                }
+                if let Some(info) = zerotwo_proto::MediaPipeline::decode(&packet) {
+                    pipeline = Some(info);
+                }
+                if let (Some(stats), Some(info)) = (stats, &pipeline) {
+                    break (stats, info.clone());
                 }
             }
         })
         .await
         .expect("missing media diagnostics");
         assert!(stats.captured > 0 && stats.encoded > 0, "{stats:?}");
+        assert!(!pipeline.encoder.is_empty() && !pipeline.capture.is_empty());
+        eprintln!("Negotiated pipeline: {pipeline:?}");
+        if codec == LiveMediaCodec::Jpeg {
+            assert_eq!(pipeline.encoder, "JPEG");
+        } else {
+            assert_ne!(pipeline.encoder, "JPEG");
+        }
     }
     if motion_width < width {
         desktop.moving.store(false, Ordering::Relaxed);

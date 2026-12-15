@@ -5,6 +5,53 @@ use anyhow::Result;
 
 use super::{CaptureService, RgbaImage, ScreenCapturer};
 
+#[derive(Clone)]
+pub enum LiveFrame {
+    Rgba(Arc<RgbaImage>),
+    #[cfg(windows)]
+    Nv12(Arc<super::GpuFrame>),
+}
+
+impl LiveFrame {
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba(image) => image.dimensions(),
+            #[cfg(windows)]
+            Self::Nv12(frame) => frame.size,
+        }
+    }
+
+    pub fn rgba(&self) -> Option<&Arc<RgbaImage>> {
+        match self {
+            Self::Rgba(image) => Some(image),
+            #[cfg(windows)]
+            Self::Nv12(_) => None,
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.rgba().is_none()
+    }
+
+    pub fn same_frame(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rgba(a), Self::Rgba(b)) => Arc::ptr_eq(a, b),
+            #[cfg(windows)]
+            (Self::Nv12(a), Self::Nv12(b)) => Arc::ptr_eq(a, b),
+            #[cfg(windows)]
+            _ => false,
+        }
+    }
+
+    pub fn recycle(self) {
+        if let Self::Rgba(image) = self
+            && let Ok(image) = Arc::try_unwrap(image)
+        {
+            super::win_fast_gdi::recycle_rgba_buffer(image.into_raw());
+        }
+    }
+}
+
 /// Confined to the session's capture thread. None means no desktop change;
 /// errors (including DXGI access loss) switch the session to snapshots.
 pub trait DesktopStream {
@@ -12,6 +59,14 @@ pub trait DesktopStream {
 }
 
 pub struct LiveCapture {
+    #[cfg(windows)]
+    wgc: Option<super::win_wgc::Capture>,
+    #[cfg(windows)]
+    wgc_retry: Option<Instant>,
+    #[cfg(windows)]
+    wgc_target: Option<Option<u32>>,
+    pub backend: &'static str,
+    pub fallback: Option<String>,
     source: Arc<dyn ScreenCapturer>,
     stream: Option<Box<dyn DesktopStream>>,
     settings: Option<(Option<u32>, u8, u32, bool)>,
@@ -24,6 +79,14 @@ pub struct LiveCapture {
 impl LiveCapture {
     pub(super) fn new(source: Arc<dyn ScreenCapturer>) -> Self {
         Self {
+            #[cfg(windows)]
+            wgc: None,
+            #[cfg(windows)]
+            wgc_retry: None,
+            #[cfg(windows)]
+            wgc_target: None,
+            backend: "snapshot",
+            fallback: None,
             source,
             stream: None,
             settings: None,
@@ -32,6 +95,78 @@ impl LiveCapture {
             last_size: (0, false),
             last_update: Instant::now(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_live(
+        &mut self,
+        monitor_id: Option<u32>,
+        fps: u8,
+        requested_max: u32,
+        effective_max: u32,
+        video: bool,
+        hide_cursor: bool,
+        allow_gpu: bool,
+    ) -> Result<LiveFrame> {
+        #[cfg(windows)]
+        {
+            // Cursor state is delivered out of band. Toggling visibility during
+            // H.264 playback should not recreate a device and encoder.
+            let target = (hide_cursor || video).then_some(monitor_id);
+            if target != self.wgc_target {
+                self.wgc_target = target;
+                self.wgc_retry = None;
+                self.wgc = None;
+                self.fallback = None;
+            }
+            if target.is_some()
+                && self.source.supports_wgc()
+                && self.wgc_retry.is_none_or(|at| Instant::now() >= at)
+            {
+                let result = (|| {
+                    if self.wgc.is_none() {
+                        self.stream = None;
+                        self.last = None;
+                        self.settings = None;
+                        self.wgc = Some(super::win_wgc::Capture::open(monitor_id)?);
+                    }
+                    let capture = self.wgc.as_mut().unwrap();
+                    let frame = capture.next(fps, effective_max, video, video && allow_gpu)?;
+                    self.backend = "Windows Graphics Capture";
+                    self.fallback = if video {
+                        capture.conversion_error.clone()
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>(frame)
+                })();
+                match result {
+                    Ok(frame) => return Ok(frame),
+                    Err(e) => {
+                        self.wgc = None;
+                        self.wgc_retry = Some(Instant::now() + Duration::from_secs(10));
+                        self.fallback = Some(format!("WGC: {e:#}"));
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = allow_gpu;
+        let image = self.capture(
+            monitor_id,
+            fps,
+            requested_max,
+            effective_max,
+            video,
+            hide_cursor,
+        )?;
+        self.backend = match (cfg!(windows), self.stream.is_some()) {
+            (true, true) => "DXGI",
+            (true, false) => "GDI",
+            (false, true) if cfg!(target_os = "macos") => "ScreenCaptureKit",
+            _ => "snapshot",
+        };
+        Ok(LiveFrame::Rgba(image))
     }
 
     pub fn capture(

@@ -1007,9 +1007,50 @@ pub const DGRAM_TAG_FAST_POINTER: u8 = 0x02;
 pub const DGRAM_TAG_CURSOR_SHAPE: u8 = 0x03;
 pub const DGRAM_TAG_CURSOR_POSITION: u8 = 0x04;
 pub const DGRAM_TAG_MEDIA_STATS: u8 = 0x05;
+pub const DGRAM_TAG_MEDIA_PIPELINE: u8 = 0x06;
+
+/// Separate from the fixed seven-byte stats packet so older controllers still
+/// get the original FPS counters. Never transmit images or host identifiers.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MediaPipeline {
+    pub capture: String,
+    pub encoder: String,
+    pub conversion: String,
+    pub fallback_reason: Option<String>,
+}
+
+impl MediaPipeline {
+    pub fn encode(&self) -> Bytes {
+        let clean = |s: &str, limit| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(limit)
+                .collect::<String>()
+        };
+        let compact = Self {
+            capture: clean(&self.capture, 32),
+            encoder: clean(&self.encoder, 72),
+            conversion: clean(&self.conversion, 32),
+            fallback_reason: self.fallback_reason.as_deref().map(|s| clean(s, 128)),
+        };
+        let mut packet = vec![DGRAM_TAG_MEDIA_PIPELINE];
+        rmp_serde::encode::write(&mut packet, &compact).expect("string fields serialize");
+        packet.into()
+    }
+
+    pub fn decode(packet: &[u8]) -> Option<Self> {
+        let [DGRAM_TAG_MEDIA_PIPELINE, payload @ ..] = packet else {
+            return None;
+        };
+        if payload.len() > 1100 {
+            return None;
+        }
+        rmp_serde::from_slice(payload).ok()
+    }
+}
 
 /// One sample per second, independent of the video frame sequence.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MediaStatsDatagram {
     pub captured: u8,
     pub encoded: u8,
@@ -1560,15 +1601,41 @@ impl UniMediaFrame {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStats {
+    pub target_fps: u8,
+    pub submitted_fps: u16,
+    pub drawn_fps: u16,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub decoder_fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerformanceSnapshot {
+    pub path: String,
+    pub rtt_ms: f64,
+    pub received_bytes: u64,
+    pub media: Option<MediaStatsDatagram>,
+    pub received_fps: Option<u8>,
+    pub pipeline: Option<MediaPipeline>,
+    pub render: Option<RenderStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ipc_op", rename_all = "snake_case")]
 pub enum LocalIpcRequest {
     GetStatus,
+    GetPerformance,
     ForwardRpc { request: RpcRequest },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ipc_status", rename_all = "snake_case")]
 pub enum LocalIpcResponse {
+    Performance {
+        snapshot: Box<PerformanceSnapshot>,
+    },
     Status {
         connected: bool,
         device_name: Option<String>,
@@ -1626,6 +1693,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_diagnostics_are_bounded_and_independent_of_legacy_stats() {
+        let info = MediaPipeline {
+            capture: "Windows Graphics Capture".into(),
+            encoder: "Intel® Quick Sync".into(),
+            conversion: "D3D11 BGRA → NV12".into(),
+            fallback_reason: Some("测试\n".repeat(1000)),
+        };
+        let bytes = info.encode();
+        assert!(bytes.len() < 1200);
+        let decoded = MediaPipeline::decode(&bytes).unwrap();
+        assert_eq!(decoded.encoder, info.encoder);
+        assert_eq!(decoded.fallback_reason.unwrap().chars().count(), 128);
+        assert!(MediaStatsDatagram::decode(&bytes).is_none());
+        assert!(MediaPipeline::decode(&bytes[..bytes.len() - 1]).is_none());
+        assert!(MediaPipeline::decode(&[DGRAM_TAG_MEDIA_STATS, 60, 59, 0, 2, 0, 0]).is_none());
+    }
 
     #[test]
     fn ticket_roundtrip_validation_and_candidate_priority() {

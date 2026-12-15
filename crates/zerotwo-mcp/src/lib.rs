@@ -279,6 +279,16 @@ fn parse_coord_space(raw: Option<&str>) -> Result<CoordSpace, String> {
 #[tool_router]
 impl ZeroTwoMcpServer {
     #[tool(
+        description = "Read live ApusDesk performance counters without taking screenshots. media.captured/encoded, received_fps and render.submitted_fps/drawn_fps are frames per second. Includes actual capture backend, encoder, conversion, fallback reasons, QUIC path, RTT and cumulative receive bytes. GUI samples expire after 3 seconds; null means unavailable, zero may mean an idle desktop. Direct MCP without the GUI reports network only."
+    )]
+    async fn performance_stats(&self) -> Result<CallToolResult, McpError> {
+        match self.backend.performance().await {
+            Ok(snapshot) => self.tool_ok_untrusted_json("performance_stats", json!(snapshot)),
+            Err(e) => tool_err(e.to_string()),
+        }
+    }
+
+    #[tool(
         description = "Query remote computer OS, monitors, Retina/DPI scale factors, Virtual Overlay IPs (Tailscale/ZeroTier/EasyTier/WireGuard), permissions, and AI Kill Switch state."
     )]
     async fn system_info(&self) -> Result<CallToolResult, McpError> {

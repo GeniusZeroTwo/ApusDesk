@@ -95,6 +95,7 @@ unsafe extern "C" {
         value: *mut *const c_void,
     ) -> u8;
     fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
+    fn CFStringGetCString(string: CFStringRef, buf: *mut u8, len: isize, encoding: u32) -> u8;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
 }
@@ -156,6 +157,8 @@ unsafe extern "C" {
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    static kVTCompressionPropertyKey_EncoderID: CFStringRef;
+    static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
@@ -165,6 +168,12 @@ unsafe extern "C" {
     static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
+    fn VTSessionCopyProperty(
+        session: VTCompressionSessionRef,
+        key: CFStringRef,
+        allocator: CFAllocatorRef,
+        value: *mut CFTypeRef,
+    ) -> OSStatus;
     fn VTCompressionSessionCreate(
         allocator: CFAllocatorRef,
         width: i32,
@@ -207,6 +216,7 @@ type EncodedSlot = Mutex<Option<Result<(bool, Vec<u8>)>>>;
 /// Native Apple `VideoToolbox` low-latency H.264 Annex-B hardware encoder.
 pub struct VideoToolboxH264Encoder {
     session: VTCompressionSessionRef,
+    encoder_name: String,
     width: u32,
     height: u32,
     frame_index: i64,
@@ -227,6 +237,7 @@ impl VideoToolboxH264Encoder {
     pub fn new() -> Result<Self> {
         Ok(Self {
             session: ptr::null_mut(),
+            encoder_name: "VideoToolbox".into(),
             width: 0,
             height: 0,
             frame_index: 0,
@@ -379,6 +390,42 @@ impl VideoToolboxH264Encoder {
             self.applied_bitrate_bps = 0;
             self.apply_dynamic_rate_properties(new_session, width, height);
             let _ = VTCompressionSessionPrepareToEncodeFrames(new_session);
+            // Query once per negotiated session, never infer acceleration
+            // from the user's codec selection or from the machine model.
+            self.encoder_name = "VideoToolbox".into();
+            let mut value = ptr::null();
+            if VTSessionCopyProperty(
+                new_session,
+                kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                ptr::null(),
+                &mut value,
+            ) == 0 && !value.is_null()
+            {
+                self.encoder_name.push_str(if CFBooleanGetValue(value) != 0 {
+                    " (hardware)"
+                } else {
+                    " (software)"
+                });
+                CFRelease(value);
+            }
+            value = ptr::null();
+            if VTSessionCopyProperty(
+                new_session,
+                kVTCompressionPropertyKey_EncoderID,
+                ptr::null(),
+                &mut value,
+            ) == 0 && !value.is_null()
+            {
+                const UTF8: u32 = 0x0800_0100;
+                let mut buf = [0u8; 256];
+                if CFStringGetCString(value, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0
+                    && let Ok(id) = std::ffi::CStr::from_bytes_until_nul(&buf)
+                {
+                    self.encoder_name.push_str(": ");
+                    self.encoder_name.push_str(&id.to_string_lossy());
+                }
+                CFRelease(value);
+            }
         }
 
         self.session = new_session;
@@ -561,6 +608,10 @@ unsafe fn extract_annex_b_from_sample_buffer(
 }
 
 impl HardwareVideoEncoder for VideoToolboxH264Encoder {
+    fn name(&self) -> &str {
+        &self.encoder_name
+    }
+
     fn codec(&self) -> LiveMediaCodec {
         LiveMediaCodec::H264AnnexB
     }

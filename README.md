@@ -26,7 +26,8 @@ ApusDesk unifies **AI MCP Computer Control** (for Claude Desktop, Cursor, Antigr
    - **Desktop streaming**: The GUI receives frames on reliable unidirectional QUIC streams and uses datagrams for fast pointer motion. H.264 uses VideoToolbox on macOS or a hardware Media Foundation transform on Windows, with Annex-B output for WebCodecs. The actual Windows encoder depends on the GPU driver. An unavailable or stalled encoder falls back to JPEG.
    - **Local IPC Session Hub (`~/.apusdesk/hub.json`)**: Allows the **Tauri v2 GUI** (`ApusDesk`) and `stdio` **MCP processes** (`ApusDesk mcp`) to share a **single P2P QUIC connection**. Watch the remote desktop live with red AI target reticles while your AI operates it!
 
-3. **12 Built-In MCP Tools (`rmcp` 3.12) with Automatic Retina / HiDPI Alignment**
+3. **13 Built-In MCP Tools (`rmcp` 3.12) with Automatic Retina / HiDPI Alignment**
+   - **Live diagnostics**: `performance_stats` reads the shared GUI session's capture, encode, network receive, render submission and draw rates, RTT, actual encoder and fallback reasons. No screenshot or remote shell is needed. Samples older than three seconds are `null`, while an idle desktop can legitimately show zero FPS. Direct MCP sessions without a GUI report network data only.
    - **System Efficiency**: `exec_shell` (async timeout + kill-on-abort + output cap), `fs_read`, `fs_write`, `clipboard_rw`, `window_list`, `window_focus`, `system_info`.
    - **Native Accessibility Layer**: `inspect_ui_tree` (extracts interactive window/control nodes with precomputed logical `center_x`, `center_y` for zero-screenshot clicking).
    - **Vision & Input Layer**: `capture_screen` (crisp WebP/JPEG/PNG resized to VLM-optimal `1568px` with isolated Retina/DPI transform matrix), `mouse_action` (click, double-click, right-click, move, smooth drag, scroll), `keyboard_input` (Unicode/Chinese text via automatic clipboard paste fallback, special keys, hotkey chords), and `kill_switch`.
@@ -69,6 +70,8 @@ cargo run --release -p zerotwo-daemon -- --port 19020 --no-rendezvous
 ```
 
 On macOS, grant **Screen Recording** and **Accessibility** permissions to your terminal or the `zerotwo-daemon` binary when prompted.
+
+On Windows, the live stream prefers Windows Graphics Capture for hidden cursors and video. The D3D11 video processor scales BGRA into BT.709 NV12 textures for a compatible Media Foundation hardware encoder. If texture input fails, ApusDesk tries CPU conversion with hardware encoding before JPEG. When WGC cannot exclude the cursor, hidden-cursor sessions use GDI. Check the controller's quality menu or hover over the codec to see the active path. Run `cargo test --release -p zerotwo-capture wgc_nv12_hardware -- --ignored --nocapture` on an interactive Windows desktop to require GPU input end to end.
 
 To check the Windows GPU path, run `cargo test --release -p zerotwo-capture windows_hardware_motion_pli_and_resize -- --ignored --nocapture` on the controlled PC. This checks hardware output, keyframe recovery and resizing without accepting JPEG fallback. The independent `cargo test --release -p zerotwo-mcp --test media_pacing motion_with_packet_loss -- --ignored --nocapture` benchmark measures receiver throughput and frame gaps under simulated 0.5% downstream packet loss, not display FPS.
 
