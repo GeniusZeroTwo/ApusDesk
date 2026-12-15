@@ -849,6 +849,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: false,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .unwrap();
@@ -889,6 +890,7 @@ async fn direct_virtual_ip_auth_security_permissions_and_60fps_datagram_media_st
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .unwrap();
@@ -1358,6 +1360,7 @@ async fn lan_zero_config_discovery_60fps_h264_pli_overlay_and_input_release_e2e(
             codec: LiveMediaCodec::H264AnnexB,
             prefer_uni_stream: false,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .unwrap();
@@ -2209,6 +2212,7 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .expect("ConfigureLiveStream over DERP succeeds");
@@ -2346,6 +2350,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .expect("ConfigureLiveStream succeeds");
@@ -2427,6 +2432,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: true,
             hide_cursor: false,
+            supports_gop_stream: false,
         })
         .await
         .expect("mid-session ConfigureLiveStream succeeds");
@@ -2451,6 +2457,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         codec: LiveMediaCodec::Jpeg,
         prefer_uni_stream: true,
         hide_cursor,
+        supports_gop_stream: false,
     };
     second_sess.rpc(configure(true)).await.unwrap();
     let hidden = tokio::time::timeout(Duration::from_secs(3), next_ztm2(second_sess.clone()))
@@ -2547,5 +2554,333 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         other => panic!("expected ApplicationClosed(0x0202), got {other:?}"),
     }
 
+    srv_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_gop_uni_stream_pli_hol_reset_and_fast_scroll_datagram_e2e() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use zerotwo_capture::{RgbaImage, ScreenCapturer};
+    use zerotwo_proto::{
+        FastScrollDatagram, MonitorInfo, UniMediaFrame, UniMediaStreamKind, drain_uni_media_stream,
+    };
+
+    /// Animated desktop with a small moving 64x64 indicator so Frame 0 is a keyframe
+    /// and subsequent frames are incremental delta frames within the same GOP.
+    struct SmallSpriteDesktop {
+        tick: AtomicU32,
+    }
+
+    impl ScreenCapturer for SmallSpriteDesktop {
+        fn list_monitors(&self) -> anyhow::Result<Vec<MonitorInfo>> {
+            SyntheticScreenCapturer::retina_single_display().list_monitors()
+        }
+
+        fn capture_raw(&self, _: Option<u32>) -> anyhow::Result<(MonitorInfo, RgbaImage)> {
+            let w = 960u32;
+            let h = 540u32;
+            let mut img = RgbaImage::from_pixel(w, h, image::Rgba([28, 34, 46, 255]));
+            let step = self.tick.fetch_add(1, Ordering::Relaxed);
+            let x0 = ((step * 12) % (w - 64)) as usize;
+            let y0 = 120usize;
+            let raw = img.as_mut();
+            for y in y0..y0 + 48 {
+                let row_start = (y * w as usize + x0) * 4;
+                for px in raw[row_start..row_start + 48 * 4].as_chunks_mut::<4>().0 {
+                    *px = [240, ((step * 37) & 0xff) as u8, 80, 255];
+                }
+            }
+            Ok((self.list_monitors()?.remove(0), img))
+        }
+    }
+
+    let agent_identity = NodeIdentity::generate().unwrap();
+    let agent_fp = agent_identity.fingerprint_hex.clone();
+    let agent_ep =
+        ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), agent_identity).unwrap();
+    let agent_addr = agent_ep.local_addr().unwrap();
+
+    let capturer = Arc::new(SmallSpriteDesktop {
+        tick: AtomicU32::new(0),
+    });
+    let capture_svc = CaptureService::new(capturer, Arc::new(DpiMapper::new()));
+    let mock_ctrl = Arc::new(MockControlBackend::new());
+    let kill_switch = KillSwitch::new();
+    let mut cfg = AgentConfig::new("gop-secret", PermissionLevel::FullAccess, agent_addr.port());
+    cfg.allow_ipv6 = false;
+    let agent_core = AgentCore::new(cfg, capture_svc, mock_ctrl.clone(), kill_switch);
+
+    let srv_ep = agent_ep.clone();
+    let srv_core = agent_core.clone();
+    let srv_task = tokio::spawn(async move {
+        srv_core.serve_endpoint(srv_ep).await;
+    });
+
+    let ctrl_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .unwrap();
+    let sess = ctrl_ep
+        .connect_direct_immediate(
+            agent_addr,
+            "gop-secret",
+            Some(agent_fp),
+            "gop-e2e-client",
+            Duration::from_secs(4),
+        )
+        .await
+        .expect("direct QUIC connection established");
+
+    // 1. Negotiate persistent per-GOP unidirectional streaming (`supports_gop_stream: true`)
+    let (tx_events, mut rx_events) =
+        tokio::sync::mpsc::unbounded_channel::<(quinn::StreamId, UniMediaStreamKind, UniMediaFrame)>();
+    let (tx_stream_done, mut rx_stream_done) =
+        tokio::sync::mpsc::unbounded_channel::<(quinn::StreamId, UniMediaStreamKind)>();
+
+    let accept_sess = sess.clone();
+    let reader_pool = tokio::spawn(async move {
+        while let Ok(recv) = accept_sess.accept_uni_stream().await {
+            let sid = recv.id();
+            let tx_ev = tx_events.clone();
+            let tx_done = tx_stream_done.clone();
+            tokio::spawn(async move {
+                if let Ok(kind) = drain_uni_media_stream(recv, move |k, f| {
+                    let tx = tx_ev.clone();
+                    async move { tx.send((sid, k, f)).is_ok() }
+                })
+                .await
+                {
+                    let _ = tx_done.send((sid, kind));
+                }
+            });
+        }
+    });
+
+    sess.rpc(RpcRequest::ConfigureLiveStream {
+        enabled: true,
+        monitor_id: Some(1),
+        fps: 60,
+        max_dimension: 960,
+        quality: 85,
+        codec: LiveMediaCodec::Jpeg,
+        prefer_uni_stream: true,
+        hide_cursor: true,
+        supports_gop_stream: true,
+    })
+    .await
+    .expect("ConfigureLiveStream(supports_gop_stream=true) succeeds");
+
+    // Receive Frame 0 (IDR/keyframe) + at least 2 subsequent delta frames incrementally on the SAME open GOP stream!
+    let (gop0_sid, kind0, f0) = tokio::time::timeout(Duration::from_secs(3), rx_events.recv())
+        .await
+        .expect("GOP 0 Frame 0 arrived")
+        .unwrap();
+    assert_eq!(kind0, UniMediaStreamKind::PersistentGop);
+    assert!(f0.keyframe, "first frame on GOP stream must be keyframe");
+
+    let mut same_stream_deltas = 0usize;
+    while same_stream_deltas < 2 {
+        let (sid, kind, f) = tokio::time::timeout(Duration::from_secs(3), rx_events.recv())
+            .await
+            .expect("incremental delta frame arrived while GOP stream is still open")
+            .unwrap();
+        if !f.is_cursor_only() {
+            assert_eq!(kind, UniMediaStreamKind::PersistentGop);
+            assert_eq!(
+                sid, gop0_sid,
+                "delta frames within a GOP must reuse the exact same persistent QUIC stream"
+            );
+            assert!(!f.keyframe);
+            same_stream_deltas += 1;
+        }
+    }
+    // Verify GOP stream 0 has NOT finished yet (incremental streaming without waiting for EOF!)
+    assert!(
+        rx_stream_done.try_recv().is_err(),
+        "GOP stream 0 must still be open after delivering incremental frames"
+    );
+
+    // 2. Trigger PLI (`RequestKeyFrame`) -> Agent must immediately `reset()` GOP stream 0
+    //    and open a brand-new `ZTG1` GOP stream starting with a fresh keyframe!
+    sess.rpc(RpcRequest::RequestKeyFrame)
+        .await
+        .expect("RequestKeyFrame PLI succeeds");
+
+    let new_gop_sid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (sid, kind, f) = rx_events.recv().await.unwrap();
+            if sid != gop0_sid && !f.is_cursor_only() {
+                assert_eq!(kind, UniMediaStreamKind::PersistentGop);
+                assert!(
+                    f.keyframe,
+                    "new GOP stream opened after PLI must start with a keyframe"
+                );
+                break sid;
+            }
+        }
+    })
+    .await
+    .expect("new GOP stream opened promptly after PLI");
+    assert_ne!(new_gop_sid, gop0_sid);
+
+    // Confirm old GOP stream 0 exited cleanly after sender `reset()`
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (done_sid, done_kind) = rx_stream_done.recv().await.unwrap();
+            if done_sid == gop0_sid {
+                assert_eq!(done_kind, UniMediaStreamKind::PersistentGop);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reset old GOP stream terminated cleanly on receiver");
+
+    // 3. Verify 0-RTT `FastScrollDatagram` fast lane + wraparound-safe stale `seq` filtering!
+    sess.send_fast_scroll(FastScrollDatagram {
+        seq: 10,
+        monitor_id: 1,
+        logical_x: 320,
+        logical_y: 240,
+        delta_x: 0,
+        delta_y: -120,
+    })
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock_ctrl.recorded_ops().iter().any(|op| {
+                matches!(
+                    op,
+                    RecordedControlOp::Scroll {
+                        pos: Some((320, 240)),
+                        delta_x: 0,
+                        delta_y: -120,
+                    }
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("FastScrollDatagram seq=10 delivered to ControlBackend");
+
+    // Out-of-order stale `seq = 9` MUST be dropped, while newer `seq = 11` MUST execute!
+    sess.send_fast_scroll(FastScrollDatagram {
+        seq: 9,
+        monitor_id: 1,
+        logical_x: 320,
+        logical_y: 240,
+        delta_x: 77,
+        delta_y: 77,
+    })
+    .unwrap();
+    sess.send_fast_scroll(FastScrollDatagram {
+        seq: 11,
+        monitor_id: 1,
+        logical_x: 500,
+        logical_y: 260,
+        delta_x: -15,
+        delta_y: 90,
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock_ctrl.recorded_ops().iter().any(|op| {
+                matches!(
+                    op,
+                    RecordedControlOp::Scroll {
+                        pos: Some((500, 260)),
+                        delta_x: -15,
+                        delta_y: 90,
+                    }
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("FastScrollDatagram seq=11 delivered");
+    assert!(
+        !mock_ctrl.recorded_ops().iter().any(|op| matches!(
+            op,
+            RecordedControlOp::Scroll {
+                delta_x: 77,
+                delta_y: 77,
+                ..
+            }
+        )),
+        "stale out-of-order FastScrollDatagram seq=9 must be discarded"
+    );
+
+    // Human GUI `FastScrollDatagram` MUST continue working even when AI Kill Switch is tripped!
+    sess.rpc(RpcRequest::SetKillSwitch {
+        tripped: true,
+        reason: Some("ai-emergency-stop".into()),
+        source: zerotwo_proto::ActionSource::HumanGui,
+    })
+    .await
+    .expect("SetKillSwitch(tripped=true) succeeds");
+    sess.send_fast_scroll(FastScrollDatagram {
+        seq: 12,
+        monitor_id: 1,
+        logical_x: 410,
+        logical_y: 310,
+        delta_x: 0,
+        delta_y: -60,
+    })
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if mock_ctrl.recorded_ops().iter().any(|op| {
+                matches!(
+                    op,
+                    RecordedControlOp::Scroll {
+                        pos: Some((410, 310)),
+                        delta_x: 0,
+                        delta_y: -60,
+                    }
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Human FastScrollDatagram seq=12 must execute even while AI Kill Switch is tripped");
+
+    // 4. Verify runtime backward-compatibility fallback when `supports_gop_stream: false` (v0.7.9 mode)
+    sess.rpc(RpcRequest::ConfigureLiveStream {
+        enabled: true,
+        monitor_id: Some(1),
+        fps: 30,
+        max_dimension: 960,
+        quality: 80,
+        codec: LiveMediaCodec::Jpeg,
+        prefer_uni_stream: true,
+        hide_cursor: true,
+        supports_gop_stream: false,
+    })
+    .await
+    .expect("ConfigureLiveStream(supports_gop_stream=false) succeeds");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_sid, kind, f) = rx_events.recv().await.unwrap();
+            if kind == UniMediaStreamKind::LegacySingleFrame && f.keyframe {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cleanly switched to legacy v0.7.9 ZTM2 single-frame streams");
+
+    reader_pool.abort();
     srv_task.abort();
 }

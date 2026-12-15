@@ -4,9 +4,12 @@
 
 pub mod autohost;
 pub mod file_drop;
+#[cfg(windows)]
+pub mod windows_host;
 
 use std::collections::VecDeque;
 use std::io::SeekFrom;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,18 +17,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use quinn::Connection;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Notify, mpsc, watch};
 use zerotwo_capture::{
-    ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, LiveFrame, balance_motion_rects,
-    compute_rgba_frame_hash, create_hardware_h264_encoder, detect_dirty_tile_mask,
-    encode_rgba_rects_parallel, is_hardware_h264_available, merge_tile_mask_to_rects,
-    split_fullscreen_into_parallel_bands, tighten_dirty_rects_mcu_aligned,
-    win_fast_gdi::recycle_rgba_buffer,
+    ALL_DIRTY_TILES_MASK, CaptureService, FramePacer, HardwareVideoEncoder, LiveFrame,
+    LiveStreamActivityGuard, balance_motion_rects, compute_rgba_frame_hash,
+    create_hardware_h264_encoder, detect_dirty_tile_mask, encode_rgba_rects_parallel,
+    is_hardware_h264_available, merge_tile_mask_to_rects, promote_capture_thread_qos,
+    promote_encoder_thread_qos, rgba_frames_equal_fast, split_fullscreen_into_parallel_bands,
+    tighten_dirty_rects_mcu_aligned, win_fast_gdi::recycle_rgba_buffer,
 };
 use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
@@ -38,10 +42,11 @@ use zerotwo_net::{
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorPositionDatagram,
-    CursorShapeDatagram, FastPointerDatagram, ImageFormat, KeyboardCommand, LiveMediaCodec,
-    MediaPipeline, MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel,
+    CursorShapeDatagram, FastPointerDatagram, FastScrollDatagram, ImageFormat, KeyboardCommand,
+    LiveMediaCodec, MediaPipeline, MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel,
     QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest,
-    RpcResponse, SystemInfo, UniMediaFrame, now_unix_ms, read_frame, seq_is_newer, write_frame,
+    RpcResponse, SystemInfo, UniMediaFrame, frame_gop_stream_packet, now_unix_ms, read_frame,
+    seq_is_newer, write_frame,
 };
 
 const MAX_EVENT_LOG: usize = 256;
@@ -136,6 +141,7 @@ struct LiveStreamSpec {
     codec: LiveMediaCodec,
     prefer_uni_stream: bool,
     hide_cursor: bool,
+    supports_gop_stream: bool,
 }
 
 impl Default for LiveStreamSpec {
@@ -149,6 +155,7 @@ impl Default for LiveStreamSpec {
             codec: LiveMediaCodec::Jpeg,
             prefer_uni_stream: false,
             hide_cursor: false,
+            supports_gop_stream: false,
         }
     }
 }
@@ -393,18 +400,10 @@ impl AgentCore {
             .map(Arc::new);
 
         while let Some(incoming) = endpoint.accept().await {
-            let remote = normalize_socket_addr(incoming.remote_address());
-            let local_is_overlay = incoming.local_ip().is_some_and(is_local_virtual_overlay_ip);
-            let profile = if local_is_overlay
-                || matches!(
-                    classify_direct_addr(remote),
-                    CandidateKind::VirtualOverlay { .. }
-                )
-            {
-                TransportPathProfile::VirtualOverlay
-            } else {
-                TransportPathProfile::DirectPhysical
-            };
+            let profile = select_incoming_server_path_profile(
+                incoming.remote_address(),
+                incoming.local_ip(),
+            );
 
             let chosen_cfg = match profile {
                 TransportPathProfile::VirtualOverlay => overlay_cfg.clone(),
@@ -459,6 +458,7 @@ impl AgentCore {
         let dgram_cursor_nudge = cursor_nudge.clone();
         let dgram_task = tokio::spawn(async move {
             let mut highest_seq: Option<u32> = None;
+            let mut highest_scroll_seq: Option<u32> = None;
             while let Ok(pkt) = dgram_conn.read_datagram().await {
                 if !dgram_auth.load(Ordering::Acquire) {
                     continue;
@@ -476,6 +476,20 @@ impl AgentCore {
                     dgram_core
                         .control
                         .move_mouse_fast(ptr.logical_x, ptr.logical_y);
+                    dgram_cursor_nudge.notify_one();
+                } else if let Some(scroll) = FastScrollDatagram::decode(&pkt) {
+                    if let Some(prev) = highest_scroll_seq
+                        && !seq_is_newer(scroll.seq, prev)
+                    {
+                        continue;
+                    }
+                    highest_scroll_seq = Some(scroll.seq);
+                    dgram_core.control.mouse_scroll_fast(
+                        scroll.logical_x,
+                        scroll.logical_y,
+                        i32::from(scroll.delta_x),
+                        i32::from(scroll.delta_y),
+                    );
                     dgram_cursor_nudge.notify_one();
                 }
             }
@@ -1238,6 +1252,7 @@ impl AgentCore {
                 codec,
                 prefer_uni_stream,
                 hide_cursor,
+                supports_gop_stream,
             } => {
                 let clamped_fps = fps.clamp(1, 60);
                 force_idr_pending.store(true, Ordering::Release);
@@ -1250,6 +1265,7 @@ impl AgentCore {
                     codec,
                     prefer_uni_stream,
                     hide_cursor,
+                    supports_gop_stream,
                 });
                 RpcResponse::LiveStreamConfigured {
                     enabled,
@@ -1277,7 +1293,18 @@ impl AgentCore {
 
             RpcRequest::PollEvents { since_seq } => {
                 let (latest_seq, events) = self.events.lock().poll_since(since_seq);
-                RpcResponse::Events { latest_seq, events }
+                // Sample independently of video and cursor visibility. Don't put
+                // a transient condition into the replayable AI event history.
+                #[cfg(windows)]
+                let higher_integrity_window = self.permission() >= PermissionLevel::ControlInput
+                    && windows_host::higher_integrity_window();
+                #[cfg(not(windows))]
+                let higher_integrity_window = false;
+                RpcResponse::Events {
+                    latest_seq,
+                    events,
+                    higher_integrity_window,
+                }
             }
 
             RpcRequest::ExchangeP2pCandidates {
@@ -1920,10 +1947,39 @@ async fn terminate_shell_process_tree(child_pid: Option<u32>, child: &mut tokio:
     let _ = child.kill().await;
 }
 
+/// Select the QUIC `TransportPathProfile` for an incoming server connection, choosing
+/// `TransportPathProfile::VirtualOverlay` (disabling `>1200B` PMTUD probes) whenever either
+/// the remote peer address or the local destination interface IP belongs to a virtual overlay.
+pub fn select_incoming_server_path_profile(
+    remote_addr: SocketAddr,
+    local_ip: Option<IpAddr>,
+) -> TransportPathProfile {
+    let remote = normalize_socket_addr(remote_addr);
+    let local_is_overlay = local_ip.is_some_and(|ip| {
+        is_local_virtual_overlay_ip(ip)
+            || matches!(
+                classify_direct_addr(SocketAddr::new(ip, 0)),
+                CandidateKind::VirtualOverlay { .. }
+            )
+    });
+    if local_is_overlay
+        || matches!(
+            classify_direct_addr(remote),
+            CandidateKind::VirtualOverlay { .. }
+        )
+    {
+        TransportPathProfile::VirtualOverlay
+    } else {
+        TransportPathProfile::DirectPhysical
+    }
+}
+
 /// Live RTT-aware adaptive pacing, concurrency, resolution, and compression policy.
 ///
-/// Cover the ACK round trip with a bounded frame window. Byte budgets are
-/// ceilings; the live sender additionally follows QUIC congestion control.
+/// Cover the ACK round trip with a bounded frame window (dynamically expandable up to `16`
+/// via BDP). Pure RTT (`65ms` / `100ms`) never hard-caps FPS below `spec_fps` (`<= 60`);
+/// FPS steps down only under measured congestion (`blocked_ms`, loss spikes, inflight
+/// saturation, or receiver `backlog_frames`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveMediaPolicy {
     pub max_inflight_frames: u32,
@@ -1940,6 +1996,39 @@ pub struct AdaptiveMediaPolicy {
     pub h264_max_bitrate_bps: Option<u32>,
 }
 
+/// Live QUIC congestion & BDP snapshot sampled per frame to adapt `max_inflight_frames`
+/// (up to `16`) and throttle FPS exclusively on real congestion.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CongestionSnapshot {
+    pub cwnd: u64,
+    pub rtt: Duration,
+    pub avg_frame_bytes: u64,
+    pub blocked_ms: u16,
+    pub lost_packets_delta: u64,
+    pub sent_packets_delta: u64,
+    pub inflight_frames: u32,
+    pub backlog_frames: u16,
+}
+
+impl CongestionSnapshot {
+    pub fn is_loss_spike(&self) -> bool {
+        self.lost_packets_delta >= 3
+            && self.lost_packets_delta.saturating_mul(50) >= self.sent_packets_delta.max(1)
+    }
+
+    pub fn is_severe_loss(&self) -> bool {
+        self.lost_packets_delta >= 8
+            && self.lost_packets_delta.saturating_mul(20) >= self.sent_packets_delta.max(1)
+    }
+
+    pub fn is_congested(&self, max_inflight_frames: u32) -> bool {
+        self.blocked_ms >= 14
+            || self.is_loss_spike()
+            || (self.inflight_frames >= max_inflight_frames && self.blocked_ms >= 8)
+            || self.backlog_frames >= 4
+    }
+}
+
 pub fn compute_adaptive_media_policy(
     rtt: Duration,
     spec_fps: u8,
@@ -1949,28 +2038,28 @@ pub fn compute_adaptive_media_policy(
     let rtt_ms = rtt.as_millis() as u64;
     let clamped_dim = spec_max_dimension.clamp(320, 7680);
     let clamped_q = spec_quality.clamp(20, 100);
+    // Do NOT hard-cut FPS to 36~48 on 65ms / 100ms WAN RTTs; uncongested high-BDP paths run full 60 FPS.
     let effective_fps = spec_fps.clamp(
         1,
         match rtt_ms {
-            0..65 => 60,
-            65..100 => 48,
-            100..200 => 36,
+            0..200 => 60,
             _ => 24,
         },
     );
     // A slot is held from encode start through the final packet's ACK. Allow
-    // one delayed ACK (25ms) and one frame for encoding, without a deep FIFO.
+    // one delayed ACK (25ms) and one frame for encoding, up to 16 in-flight frames.
     let max_inflight_frames =
-        (1 + ((rtt_ms.min(1000) + 25) * u64::from(effective_fps)).div_ceil(1000)).min(8) as u32;
+        (1 + ((rtt_ms.min(1000) + 25) * u64::from(effective_fps)).div_ceil(1000)).clamp(2, 16)
+            as u32;
 
     if rtt_ms >= 100 {
         if rtt_ms >= 200 {
             AdaptiveMediaPolicy {
                 max_inflight_frames,
-                max_inflight_bytes: 256 * 1024,
+                max_inflight_bytes: 512 * 1024,
                 effective_fps,
                 effective_max_dimension: clamped_dim.min(1152),
-                fullscreen_bands: 2,
+                fullscreen_bands: 4,
                 keyframe_jpeg_quality: clamped_q.min(50).clamp(36, 50),
                 motion_jpeg_quality: clamped_q.min(48).clamp(35, 48),
                 local_patch_jpeg_quality: clamped_q.clamp(72, 84),
@@ -1983,10 +2072,10 @@ pub fn compute_adaptive_media_policy(
             let cap_dim = if rtt_ms >= 135 { 1280 } else { 1440 };
             AdaptiveMediaPolicy {
                 max_inflight_frames,
-                max_inflight_bytes: 384 * 1024,
+                max_inflight_bytes: 1024 * 1024,
                 effective_fps,
                 effective_max_dimension: clamped_dim.min(cap_dim),
-                fullscreen_bands: 2,
+                fullscreen_bands: 4,
                 keyframe_jpeg_quality: clamped_q.min(56).clamp(42, 56),
                 motion_jpeg_quality: clamped_q.min(54).clamp(40, 54),
                 local_patch_jpeg_quality: clamped_q.clamp(76, 86),
@@ -1999,10 +2088,10 @@ pub fn compute_adaptive_media_policy(
     } else if rtt_ms >= 65 {
         AdaptiveMediaPolicy {
             max_inflight_frames,
-            max_inflight_bytes: 512 * 1024,
+            max_inflight_bytes: 1536 * 1024,
             effective_fps,
             effective_max_dimension: clamped_dim.min(1600),
-            fullscreen_bands: 2,
+            fullscreen_bands: 4,
             keyframe_jpeg_quality: clamped_q.min(64).clamp(48, 64),
             motion_jpeg_quality: clamped_q.min(60).clamp(46, 60),
             local_patch_jpeg_quality: clamped_q.clamp(80, 90),
@@ -2014,7 +2103,7 @@ pub fn compute_adaptive_media_policy(
     } else if rtt_ms >= 40 {
         AdaptiveMediaPolicy {
             max_inflight_frames,
-            max_inflight_bytes: 768 * 1024,
+            max_inflight_bytes: 2 * 1024 * 1024,
             effective_fps,
             effective_max_dimension: clamped_dim.min(2560),
             fullscreen_bands: 4,
@@ -2030,7 +2119,7 @@ pub fn compute_adaptive_media_policy(
         // Fast native LAN / Direct UDP P2P (<40ms): 100% full sharp resolution, FPS, and Q96 text!
         AdaptiveMediaPolicy {
             max_inflight_frames,
-            max_inflight_bytes: 2 * 1024 * 1024,
+            max_inflight_bytes: 4 * 1024 * 1024,
             effective_fps,
             effective_max_dimension: clamped_dim,
             fullscreen_bands: 4,
@@ -2043,6 +2132,183 @@ pub fn compute_adaptive_media_policy(
             h264_max_bitrate_bps: None,
         }
     }
+}
+
+/// Apply live BDP (`cwnd / avg_frame_bytes`, up to `16` frames) and real congestion feedback
+/// to `AdaptiveMediaPolicy`, throttling `effective_fps` only when actual congestion is observed.
+pub fn apply_congestion_and_bdp_to_policy(
+    mut policy: AdaptiveMediaPolicy,
+    snap: CongestionSnapshot,
+) -> AdaptiveMediaPolicy {
+    let avg_bytes = snap.avg_frame_bytes.max(4 * 1024);
+    if snap.cwnd > 0 {
+        let bdp_frames = snap.cwnd.div_ceil(avg_bytes).clamp(2, 16) as u32;
+        policy.max_inflight_frames = policy.max_inflight_frames.max(bdp_frames).min(16);
+        let cwnd_bytes = (snap.cwnd.saturating_mul(5) / 4).min(8 * 1024 * 1024) as u32;
+        policy.max_inflight_bytes = policy.max_inflight_bytes.max(cwnd_bytes);
+    }
+
+    let severe = snap.blocked_ms >= 28 || snap.is_severe_loss() || snap.backlog_frames >= 8;
+    if severe {
+        let floor = policy.effective_fps.min(15);
+        policy.effective_fps = (policy.effective_fps / 2).max(floor).max(1);
+    } else if snap.is_congested(policy.max_inflight_frames) {
+        let floor = policy.effective_fps.min(24);
+        policy.effective_fps = ((u16::from(policy.effective_fps) * 3) / 4)
+            .max(u16::from(floor))
+            .max(1) as u8;
+    }
+    policy
+}
+
+/// Smooth BDP/congestion-driven H.264 bitrate & fallback-dimension controller:
+/// - Computes target bitrate from `cwnd / rtt` and `blocked_ms` / packet loss.
+/// - Enforces `>= 15%` relative change deadband AND `>= 400ms` minimum update interval
+///   so hardware encoder VBV (`VideoToolbox` / `NVENC` / `QSV` / `AMF`) is never thrashed.
+/// - Keeps H.264 at full requested resolution and only steps down resolution after bitrate
+///   hits the floor while congestion persists.
+#[derive(Debug, Clone)]
+pub struct H264RateController {
+    applied_bps: Option<u32>,
+    smoothed_bps: f64,
+    last_updated_at: Option<Instant>,
+    congested_at_floor_ticks: u8,
+    recovery_ticks: u8,
+    resolution_cap: u32,
+}
+
+impl Default for H264RateController {
+    fn default() -> Self {
+        Self {
+            applied_bps: None,
+            smoothed_bps: 0.0,
+            last_updated_at: None,
+            congested_at_floor_ticks: 0,
+            recovery_ticks: 0,
+            resolution_cap: u32::MAX,
+        }
+    }
+}
+
+impl H264RateController {
+    pub const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
+    pub const DEADBAND_PCT: u64 = 15;
+
+    pub fn bitrate_bounds(width: u32, height: u32) -> (u32, u32) {
+        let pixels = u64::from(width.max(320)) * u64::from(height.max(240));
+        let floor = (pixels * 3 / 4).clamp(600_000, 2_500_000) as u32;
+        let ceiling = (pixels * 12).clamp(4_000_000, 32_000_000) as u32;
+        (floor, ceiling)
+    }
+
+    pub fn resolution_cap(&self) -> u32 {
+        self.resolution_cap
+    }
+
+    pub fn applied_bitrate_bps(&self) -> Option<u32> {
+        self.applied_bps
+    }
+
+    pub fn update(
+        &mut self,
+        now: Instant,
+        width: u32,
+        height: u32,
+        snap: CongestionSnapshot,
+    ) -> Option<u32> {
+        let (floor, ceiling) = Self::bitrate_bounds(width, height);
+        let rtt_secs = snap.rtt.as_secs_f64().max(0.004);
+        let raw_bdp_bps = if snap.cwnd > 0 {
+            ((snap.cwnd as f64 * 8.0) / rtt_secs) * 0.85
+        } else {
+            ceiling as f64
+        };
+        let penalty = if snap.blocked_ms >= 28 || snap.is_severe_loss() {
+            0.65
+        } else if snap.blocked_ms >= 12 || snap.is_loss_spike() || snap.backlog_frames >= 4 {
+            0.80
+        } else {
+            1.0
+        };
+        let target = (raw_bdp_bps * penalty).clamp(floor as f64, ceiling as f64);
+        if self.smoothed_bps <= 0.0 {
+            self.smoothed_bps = target;
+        } else if target < self.smoothed_bps && penalty < 1.0 {
+            // AIMD fast backoff under active congestion so queue buildup drains promptly.
+            self.smoothed_bps = self.smoothed_bps * 0.35 + target * 0.65;
+        } else {
+            // Gentle additive/smooth probing upward when uncongested.
+            self.smoothed_bps = self.smoothed_bps * 0.75 + target * 0.25;
+        }
+        let mut candidate = (self.smoothed_bps.round() as u32).clamp(floor, ceiling);
+        if target as u32 == floor && candidate <= floor.saturating_add(floor / 20) {
+            candidate = floor;
+        } else if target as u32 == ceiling && candidate >= ceiling.saturating_sub(ceiling / 20) {
+            candidate = ceiling;
+        }
+
+        match self.applied_bps {
+            None => {
+                self.applied_bps = Some(candidate);
+                self.last_updated_at = Some(now);
+            }
+            Some(prev) => {
+                let elapsed_ok = self
+                    .last_updated_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Self::MIN_UPDATE_INTERVAL);
+                if elapsed_ok {
+                    let diff = u64::from(candidate.abs_diff(prev));
+                    let deadband_ok = diff.saturating_mul(100)
+                        >= u64::from(prev).saturating_mul(Self::DEADBAND_PCT);
+                    let hit_extremum =
+                        (candidate == floor && prev > floor) || (candidate == ceiling && prev < ceiling);
+                    if deadband_ok || hit_extremum {
+                        self.applied_bps = Some(candidate);
+                        self.last_updated_at = Some(now);
+                    }
+
+                    let current_bps = self.applied_bps.unwrap_or(candidate);
+                    let at_floor = current_bps <= floor.saturating_add(floor / 10)
+                        && candidate <= floor.saturating_add(floor / 10);
+                    let still_congested =
+                        snap.blocked_ms >= 16 || snap.is_loss_spike() || snap.backlog_frames >= 4;
+                    if at_floor && still_congested {
+                        self.last_updated_at = Some(now);
+                        self.recovery_ticks = 0;
+                        self.congested_at_floor_ticks =
+                            self.congested_at_floor_ticks.saturating_add(1);
+                        if self.congested_at_floor_ticks >= 3 {
+                            self.congested_at_floor_ticks = 0;
+                            let cur_dim = width.max(height).min(self.resolution_cap);
+                            let next_cap = match cur_dim {
+                                3000.. => 2560,
+                                2200.. => 1920,
+                                1500.. => 1280,
+                                _ => 960,
+                            };
+                            self.resolution_cap = self.resolution_cap.min(next_cap);
+                        }
+                    } else if !still_congested && current_bps >= floor.saturating_mul(2) {
+                        self.congested_at_floor_ticks = 0;
+                        self.recovery_ticks = self.recovery_ticks.saturating_add(1);
+                        if self.recovery_ticks >= 3 {
+                            self.recovery_ticks = 0;
+                            self.resolution_cap = u32::MAX;
+                        }
+                    } else {
+                        self.congested_at_floor_ticks = 0;
+                    }
+                }
+            }
+        }
+        self.applied_bps
+    }
+}
+
+/// Post-IDR / QUIC slow-start warmup window `max(500ms, 6 * RTT)` during which `waited`
+/// (initial cwnd drain of an IDR keyframe burst) is exempted from `MotionBudget` downscaling.
+pub fn idr_warmup_window(rtt: Duration) -> Duration {
+    rtt.saturating_mul(6).max(Duration::from_millis(500))
 }
 
 /// A low RTT does not imply that the encoder or available bandwidth can
@@ -2088,6 +2354,40 @@ impl MotionBudget {
             _ => 1280,
         })
     }
+
+    fn observe_hw_encoder(
+        &mut self,
+        frame: Duration,
+        encode_only: Duration,
+        fps: u8,
+        dimension: u32,
+    ) -> Option<u32> {
+        if fps < 50 || frame > Duration::from_millis(250) {
+            *self = Self::default();
+            return None;
+        }
+        self.samples += 1;
+        self.busy += encode_only;
+        self.elapsed += frame;
+        if self.samples < 12 || self.elapsed < Duration::from_millis(500) {
+            return None;
+        }
+        let actual = self.samples as f64 / self.elapsed.as_secs_f64();
+        let busy_fraction = self.busy.as_secs_f64() / self.elapsed.as_secs_f64();
+        // Hardware H.264 prioritizes smooth BDP bitrate adaptation via `H264RateController` and
+        // only steps down resolution via `MotionBudget` if the GPU/AVE hardware block itself is
+        // saturated (`>90%` pure encode time) and collapsing below 55% of target FPS.
+        let overloaded = busy_fraction > 0.90 && actual < f64::from(fps) * 0.55;
+        *self = Self::default();
+        if !overloaded || dimension <= 1280 {
+            return None;
+        }
+        Some(match dimension {
+            3000.. => 2560,
+            2200.. => 1920,
+            _ => 1280,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -2125,9 +2425,253 @@ impl Drop for InflightFrameGuard {
 }
 
 struct OutboundUniFrame {
+    encode_gen: u64,
     is_keyframe: bool,
+    is_pli_recovery: bool,
+    supports_gop_stream: bool,
     wire_bytes: Vec<u8>,
     inflight_guard: InflightFrameGuard,
+}
+
+/// Minimum head-of-line unsent residence duration before `total_send_backlog > 3` inside
+/// Quinn's `SendStream` (`0.25 * cwnd` delayed-ACK margin) is treated as genuine HOL congestion
+/// rather than normal multi-P-frame / dirty-rect pipelining.
+fn gop_hol_stall_threshold(live_rtt: Duration) -> Duration {
+    live_rtt
+        .mul_f64(0.6)
+        .clamp(Duration::from_millis(35), Duration::from_millis(160))
+}
+
+/// Minimum residence threshold while a newly opened `ZTG1` GOP stream's own initial keyframe
+/// is still completing its first `cwnd` drain (`cur_udp_tx < keyframe_tx_watermark`): grants at
+/// least `1.0 * live_rtt + 35ms` for the keyframe's first ACK to return so `0.25 * cwnd` of
+/// small trailing P-frames/patches cannot prematurely abort an in-flight IDR on `>= 60ms` RTT links.
+fn gop_keyframe_hol_stall_threshold(live_rtt: Duration) -> Duration {
+    live_rtt
+        .saturating_add(Duration::from_millis(35))
+        .clamp(Duration::from_millis(35), Duration::from_millis(350))
+        .max(gop_hol_stall_threshold(live_rtt))
+}
+
+/// Prune transmitted frame byte watermarks (`<= cur_udp_tx`) and return total unsent send backlog
+/// across Quinn's open `SendStream` buffer (`pending_tx_watermarks.len()`) plus queued wire frames.
+fn compute_gop_total_send_backlog(
+    pending_tx_watermarks: &mut VecDeque<(Instant, u64)>,
+    cur_udp_tx: u64,
+    queued_wire_frames: usize,
+) -> usize {
+    while pending_tx_watermarks
+        .front()
+        .is_some_and(|&(_, wm)| cur_udp_tx >= wm)
+    {
+        pending_tx_watermarks.pop_front();
+    }
+    pending_tx_watermarks
+        .len()
+        .saturating_add(queued_wire_frames)
+}
+
+fn should_reset_gop_for_hol_backlog_with_keyframe(
+    pending_tx_watermarks: &mut VecDeque<(Instant, u64)>,
+    keyframe_tx_watermark: u64,
+    cur_udp_tx: u64,
+    queued_wire_frames: usize,
+    now: Instant,
+    live_rtt: Duration,
+) -> bool {
+    let total_send_backlog =
+        compute_gop_total_send_backlog(pending_tx_watermarks, cur_udp_tx, queued_wire_frames);
+    if queued_wire_frames > 3 {
+        return true;
+    }
+    if total_send_backlog <= 3 {
+        return false;
+    }
+    let stall_threshold = if cur_udp_tx < keyframe_tx_watermark {
+        gop_keyframe_hol_stall_threshold(live_rtt)
+    } else {
+        gop_hol_stall_threshold(live_rtt)
+    };
+    pending_tx_watermarks
+        .front()
+        .is_some_and(|&(enqueued_at, _)| {
+            now.saturating_duration_since(enqueued_at) >= stall_threshold
+        })
+}
+
+/// Determine whether a persistent `ZTG1` GOP stream is suffering real head-of-line send backlog:
+/// triggers only when `rx_wire` itself has queued `> 3` frames (`queued_wire_frames > 3`), or when
+/// `total_send_backlog > 3` AND the oldest unsent frame in `pending_tx_watermarks` has resided for
+/// at least `gop_hol_stall_threshold(live_rtt)` (`(0.6 * live_rtt).clamp(35ms, 160ms)`).
+#[cfg(test)]
+fn should_reset_gop_for_hol_backlog(
+    pending_tx_watermarks: &mut VecDeque<(Instant, u64)>,
+    cur_udp_tx: u64,
+    queued_wire_frames: usize,
+    now: Instant,
+    live_rtt: Duration,
+) -> bool {
+    should_reset_gop_for_hol_backlog_with_keyframe(
+        pending_tx_watermarks,
+        0,
+        cur_udp_tx,
+        queued_wire_frames,
+        now,
+        live_rtt,
+    )
+}
+
+fn compute_gop_congested_unsent_state(
+    pending_tx_watermarks: &VecDeque<(Instant, u64)>,
+    keyframe_tx_watermark: u64,
+    cur_udp_tx: u64,
+    now: Instant,
+    live_rtt: Duration,
+) -> (u32, u64) {
+    let stall_threshold = if cur_udp_tx < keyframe_tx_watermark {
+        gop_keyframe_hol_stall_threshold(live_rtt)
+    } else {
+        gop_hol_stall_threshold(live_rtt)
+    };
+    let mut unsent_len = 0u32;
+    let mut head_unsent: Option<(Instant, u64)> = None;
+    for &(enqueued_at, wm) in pending_tx_watermarks {
+        if cur_udp_tx < wm {
+            if head_unsent.is_none() {
+                head_unsent = Some((enqueued_at, wm));
+            }
+            unsent_len = unsent_len.saturating_add(1);
+        }
+    }
+    if let Some((enqueued_at, head_wm)) = head_unsent
+        && now.saturating_duration_since(enqueued_at) >= stall_threshold
+    {
+        (unsent_len, head_wm)
+    } else {
+        (0, 0)
+    }
+}
+
+struct ActiveGopStream {
+    stream: quinn::SendStream,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    keyframe_tx_watermark: u64,
+    expected_udp_tx: u64,
+    pending_tx_watermarks: VecDeque<(Instant, u64)>,
+}
+
+impl ActiveGopStream {
+    fn total_send_backlog(&mut self, cur_udp_tx: u64, queued_wire_frames: usize) -> usize {
+        compute_gop_total_send_backlog(
+            &mut self.pending_tx_watermarks,
+            cur_udp_tx,
+            queued_wire_frames,
+        )
+    }
+
+    fn should_reset_for_hol_backlog(
+        &mut self,
+        cur_udp_tx: u64,
+        queued_wire_frames: usize,
+        now: Instant,
+        live_rtt: Duration,
+    ) -> bool {
+        should_reset_gop_for_hol_backlog_with_keyframe(
+            &mut self.pending_tx_watermarks,
+            self.keyframe_tx_watermark,
+            cur_udp_tx,
+            queued_wire_frames,
+            now,
+            live_rtt,
+        )
+    }
+
+    fn congested_unsent_state(
+        &self,
+        cur_udp_tx: u64,
+        now: Instant,
+        live_rtt: Duration,
+    ) -> (u32, u64) {
+        compute_gop_congested_unsent_state(
+            &self.pending_tx_watermarks,
+            self.keyframe_tx_watermark,
+            cur_udp_tx,
+            now,
+            live_rtt,
+        )
+    }
+
+    fn reset_now(mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+        let _ = self.stream.reset(1u32.into());
+    }
+
+    fn finish_gracefully(mut self) {
+        if self.stream.finish().is_ok() {
+            let cancel_flag = self.cancel_flag;
+            let cancel_notify = self.cancel_notify;
+            let mut stream = self.stream;
+            tokio::spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(2), stream.stopped())
+                    .await
+                    .is_err()
+                {
+                    let _ = stream.reset(1u32.into());
+                    cancel_flag.store(true, Ordering::Release);
+                    cancel_notify.notify_waiters();
+                }
+            });
+        } else {
+            self.reset_now();
+        }
+    }
+
+    fn spawn_inflight_release(
+        &self,
+        conn: Connection,
+        target_tx: u64,
+        live_rtt: Duration,
+        drain_timeout: Duration,
+        stall_force_idr: Arc<AtomicBool>,
+        inflight_guard: InflightFrameGuard,
+    ) {
+        let cancel_flag = self.cancel_flag.clone();
+        let cancel_notify = self.cancel_notify.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + drain_timeout;
+            loop {
+                if cancel_flag.load(Ordering::Acquire) || conn.close_reason().is_some() {
+                    drop(inflight_guard);
+                    return;
+                }
+                if conn.stats().udp_tx.bytes >= target_tx {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    stall_force_idr.store(true, Ordering::Release);
+                    drop(inflight_guard);
+                    return;
+                }
+                let notified = cancel_notify.notified();
+                tokio::select! {
+                    _ = notified => {
+                        drop(inflight_guard);
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            let ack_wait = live_rtt.clamp(Duration::from_micros(250), Duration::from_millis(350));
+            let notified = cancel_notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(ack_wait) => {}
+            }
+            drop(inflight_guard);
+        });
+    }
 }
 
 struct UniEncodeStep {
@@ -2135,8 +2679,20 @@ struct UniEncodeStep {
     had_motion: bool,
     pending_sharpen: u64,
     h264_pframes: u8,
-    candidate_canvas: LiveFrame,
+    dimensions: (u32, u32),
     wire_bytes: Vec<u8>,
+}
+
+struct EncodeWorkerJob {
+    pixels: LiveFrame,
+    spec: LiveStreamSpec,
+    policy: AdaptiveMediaPolicy,
+    force_idr: bool,
+    settled: bool,
+    cur_pending_sharpen: u64,
+    cur_h264_p: u8,
+    next_fid: u32,
+    reply: tokio::sync::oneshot::Sender<(Result<Option<UniEncodeStep>>, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -2147,14 +2703,14 @@ struct EncoderFallback {
 
 struct PipelineCleanupGuard {
     stop_flag: Arc<AtomicBool>,
-    slot_cvar: Arc<Condvar>,
+    pacer: Arc<FramePacer>,
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PipelineCleanupGuard {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        self.slot_cvar.notify_all();
+        self.pacer.wake();
         for h in &self.handles {
             h.abort();
         }
@@ -2185,6 +2741,10 @@ async fn run_overlapped_uni_media_pipeline(
     first_uni_frame_opened: Arc<AtomicBool>,
     cursor_nudge: Arc<Notify>,
 ) {
+    // Hold macOS `NSActivityUserInitiated | NSActivityLatencyCritical` solely while live streaming
+    // is active; released automatically on `_activity_guard` drop for zero idle battery drain.
+    let _activity_guard =
+        LiveStreamActivityGuard::acquire("ApusDesk Live Remote Desktop Stream");
     let inflight = Arc::new(InflightTracker::default());
     let initial_rtt_us = media_conn
         .stats()
@@ -2197,34 +2757,43 @@ async fn run_overlapped_uni_media_pipeline(
     let initial_spec = *rx.borrow();
     let spec_shared = Arc::new(Mutex::new(initial_spec));
     let latest_raw = Arc::new(Mutex::new(None));
-    let slot_cvar = Arc::new(Condvar::new());
+    let frame_pacer = Arc::new(FramePacer::new());
     let raw_ready_notify = Arc::new(Notify::new());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let idle_streak = Arc::new(AtomicU32::new(0));
     let motion_limit = Arc::new(AtomicU32::new(u32::MAX));
+    let h264_dim_cap = Arc::new(AtomicU32::new(u32::MAX));
+    let shared_effective_fps = Arc::new(AtomicU8::new(initial_spec.fps.clamp(1, 60)));
+    let wire_backlog = Arc::new(AtomicU32::new(0));
+    let gop_unsent_backlog = Arc::new(AtomicU32::new(0));
+    let gop_unsent_head_tx = Arc::new(AtomicU64::new(0));
+    let last_idr_encode_gen = Arc::new(AtomicU64::new(0));
     let captured = Arc::new(AtomicU32::new(0));
-    let prev_canvas: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
+    let reset_prev_canvas = Arc::new(AtomicBool::new(false));
     let fallback = Arc::new(Mutex::new(EncoderFallback::default()));
     let cap_fallback = fallback.clone();
 
-    let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(2);
+    let (tx_wire, mut rx_wire) = mpsc::channel::<OutboundUniFrame>(8);
 
     // Stage 1: Dedicated OS Capture Thread (always overwrites `latest_raw` with freshest snapshot!)
     let cap_stop = stop_flag.clone();
     let cap_latest = latest_raw.clone();
-    let cap_cvar = slot_cvar.clone();
+    let cap_pacer = frame_pacer.clone();
     let cap_ready = raw_ready_notify.clone();
     let cap_spec = spec_shared.clone();
     let cap_idle = idle_streak.clone();
     let cap_limit = motion_limit.clone();
+    let cap_h264_dim = h264_dim_cap.clone();
+    let cap_eff_fps = shared_effective_fps.clone();
     let cap_count = captured.clone();
     let cap_rtt_us = shared_rtt_us.clone();
     let cap_svc = capture;
     let spawn_ok = std::thread::Builder::new()
         .name("apus-cap".into())
         .spawn(move || {
+            let _ = promote_capture_thread_qos();
             let mut live_capture = cap_svc.live_capture();
-            let mut previous_capture: Option<LiveFrame> = None;
+            let mut previous_token: Option<(usize, u32, u32, bool)> = None;
             let mut active_max_dim: Option<u32> = None;
             let mut last_spec_max_dim: u32 = 0;
             let mut upscale_ready_ticks: u8 = 0;
@@ -2244,15 +2813,31 @@ async fn run_overlapped_uni_media_pipeline(
                     spec.max_dimension,
                     spec.quality,
                 );
+                let want_hw_h264 = matches!(
+                    spec.codec,
+                    LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                );
+                let hw_h264_active = want_hw_h264
+                    && cap_fallback.lock().hardware.is_none()
+                    && is_hardware_h264_available();
+                // H.264 adapts bitrate smoothly first and keeps full requested dimension until
+                // bitrate hits its floor under persistent congestion; JPEG uses RTT dimension tiers.
+                let desired_policy_dim = if hw_h264_active {
+                    spec.max_dimension
+                        .clamp(320, 7680)
+                        .min(cap_h264_dim.load(Ordering::Relaxed))
+                } else {
+                    policy.effective_max_dimension
+                };
 
                 // Reset hysteresis immediately when user explicitly changes resolution preset
                 if spec.max_dimension != last_spec_max_dim {
                     last_spec_max_dim = spec.max_dimension;
-                    active_max_dim = Some(policy.effective_max_dimension);
+                    active_max_dim = Some(desired_policy_dim);
                     upscale_ready_ticks = 0;
                 }
 
-                let target_dim = policy.effective_max_dimension;
+                let target_dim = desired_policy_dim;
                 let effective_max_dim = match active_max_dim {
                     None => {
                         active_max_dim = Some(target_dim);
@@ -2268,7 +2853,7 @@ async fn run_overlapped_uni_media_pipeline(
                         // Restore 100% full sharp quality rapidly when RTT drops < 40ms (e.g. Direct P2P),
                         // while requiring 8 stable ticks near intermediate boundaries to prevent keyframe thrash.
                         upscale_ready_ticks = upscale_ready_ticks.saturating_add(1);
-                        let needed = if cur_rtt < Duration::from_millis(40) {
+                        let needed = if cur_rtt < Duration::from_millis(40) || hw_h264_active {
                             2
                         } else {
                             8
@@ -2287,12 +2872,10 @@ async fn run_overlapped_uni_media_pipeline(
                     }
                 };
 
-                let base_interval =
-                    Duration::from_micros(1_000_000 / u64::from(policy.effective_fps.max(1)));
-                let want_hw_h264 = matches!(
-                    spec.codec,
-                    LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
-                );
+                let paced_fps = cap_eff_fps
+                    .load(Ordering::Relaxed)
+                    .clamp(1, policy.effective_fps.max(1));
+                let base_interval = Duration::from_micros(1_000_000 / u64::from(paced_fps));
 
                 let allow_gpu = want_hw_h264
                     && cap_fallback.lock().texture.is_none()
@@ -2310,15 +2893,12 @@ async fn run_overlapped_uni_media_pipeline(
                         break;
                     }
                     // A native timeout returns the cached Arc for sharpening
-                    // and PLI. Count new captures, not ticks of the poll loop.
-                    if previous_capture
-                        .as_ref()
-                        .is_none_or(|p| !p.same_frame(&pixels))
-                    {
+                    // and PLI. Count new captures via lightweight token without
+                    // retaining a duplicate Arc reference to 33MB RGBA or IOSurface pools!
+                    let cur_token = pixels.frame_token();
+                    if previous_token != Some(cur_token) {
                         cap_count.fetch_add(1, Ordering::Relaxed);
-                        if let Some(old) = previous_capture.replace(pixels.clone()) {
-                            old.recycle();
-                        }
+                        previous_token = Some(cur_token);
                     }
                     let superseded = cap_latest.lock().replace((
                         pixels,
@@ -2331,7 +2911,7 @@ async fn run_overlapped_uni_media_pipeline(
                     }
                     cap_ready.notify_one();
                 } else {
-                    std::thread::sleep(Duration::from_millis(25));
+                    cap_pacer.wait_until(std::time::Instant::now() + Duration::from_millis(25));
                     continue;
                 }
 
@@ -2352,8 +2932,7 @@ async fn run_overlapped_uni_media_pipeline(
                 next_tick += target_interval;
                 let now = std::time::Instant::now();
                 if now < next_tick {
-                    let mut lock = cap_latest.lock();
-                    let _ = cap_cvar.wait_until(&mut lock, next_tick);
+                    cap_pacer.wait_until(next_tick);
                 } else {
                     next_tick = now;
                 }
@@ -2365,80 +2944,685 @@ async fn run_overlapped_uni_media_pipeline(
     }
 
     // Stage 3: Concurrent QUIC Unidirectional Stream Sender
+    // Supports both persistent per-GOP `ZTG1` streams (`supports_gop_stream = true`, with instant
+    // `reset()` on PLI recovery or `> 3` queued frame backlog to eliminate HOL blocking) and
+    // legacy `v0.7.9` per-frame `ZTM2` streams (`supports_gop_stream = false`).
     let send_conn = media_conn.clone();
     let send_force_idr = media_force_idr.clone();
+    let send_kf = media_kf.clone();
     let send_rtt_us = shared_rtt_us.clone();
     let send_uni_ready = first_uni_frame_opened;
     let send_cursor_nudge = cursor_nudge;
+    let send_backlog = wire_backlog.clone();
+    let send_gop_unsent = gop_unsent_backlog.clone();
+    let send_gop_unsent_head_tx = gop_unsent_head_tx.clone();
+    let send_last_idr_gen = last_idr_encode_gen.clone();
     let sender_handle = tokio::spawn(async move {
+        let store_gop_unsent = |count: u32, head_wm: u64| {
+            if count == 0 || head_wm == 0 {
+                send_gop_unsent_head_tx.store(0, Ordering::Release);
+                send_gop_unsent.store(0, Ordering::Relaxed);
+            } else {
+                send_gop_unsent.store(count, Ordering::Relaxed);
+                send_gop_unsent_head_tx.store(head_wm, Ordering::Release);
+            }
+        };
+        let request_idr_for_dropped_delta = |pkt_gen: u64| {
+            if send_last_idr_gen.load(Ordering::Acquire) <= pkt_gen {
+                send_force_idr.store(true, Ordering::Release);
+                send_kf.notify_one();
+            }
+        };
+        let mut active_gop: Option<ActiveGopStream> = None;
         while let Some(pkt) = rx_wire.recv().await {
-            let live_rtt = send_conn.stats().path.rtt;
+            let queued_including_pkt = send_backlog.fetch_sub(1, Ordering::AcqRel) as usize;
+            let stats_now = send_conn.stats();
+            let live_rtt = stats_now.path.rtt;
+            let cur_udp_tx = stats_now.udp_tx.bytes;
             send_rtt_us.store(
                 live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
                 Ordering::Relaxed,
             );
+            let size_allowance_ms = (pkt.wire_bytes.len() as u64 / 20)
+                .min(if pkt.is_keyframe { 5500 } else { 1800 });
+            let base_ms = (live_rtt.as_millis() as u64)
+                .saturating_mul(8)
+                .max(if pkt.is_keyframe { 2200 } else { 1200 });
+            let max_cap_ms = if pkt.is_keyframe { 8000 } else { 3600 };
+            let drain_timeout =
+                Duration::from_millis(base_ms.saturating_add(size_allowance_ms).min(max_cap_ms));
             let inflight_guard = pkt.inflight_guard;
-            if let Ok(mut send) = send_conn.open_uni().await {
-                if !send_uni_ready.swap(true, Ordering::AcqRel) {
-                    send_cursor_nudge.notify_one();
+
+            if !pkt.supports_gop_stream {
+                store_gop_unsent(0, 0);
+                if let Some(old) = active_gop.take() {
+                    old.finish_gracefully();
                 }
-                // Lower priority (`-1`) than interactive control/input RPC streams (`10`) so human
-                // clicks, keystrokes, and PLI requests never queue behind video keyframes.
-                let _ = send.set_priority(-1);
-                if send.write_all(&pkt.wire_bytes).await.is_ok() && send.finish().is_ok() {
-                    let size_allowance_ms = (pkt.wire_bytes.len() as u64 / 20)
-                        .min(if pkt.is_keyframe { 5500 } else { 1800 });
-                    let base_ms = (live_rtt.as_millis() as u64)
-                        .saturating_mul(8)
-                        .max(if pkt.is_keyframe { 2200 } else { 1200 });
-                    let max_cap_ms = if pkt.is_keyframe { 8000 } else { 3600 };
-                    let drain_timeout =
-                        Duration::from_millis(base_ms.saturating_add(size_allowance_ms).min(max_cap_ms));
-                    let stall_force_idr = send_force_idr.clone();
-                    tokio::spawn(async move {
-                        if tokio::time::timeout(drain_timeout, send.stopped())
-                            .await
-                            .is_err()
-                        {
-                            // Abandon multi-second stalled stream so quinn stops retransmitting
-                            // stale video bytes and emit a fresh full keyframe on the next frame!
-                            let _ = send.reset(1u32.into());
-                            stall_force_idr.store(true, Ordering::Release);
-                        }
-                        drop(inflight_guard);
-                    });
+                if let Ok(mut send) = send_conn.open_uni().await {
+                    if !send_uni_ready.swap(true, Ordering::AcqRel) {
+                        send_cursor_nudge.notify_one();
+                    }
+                    // Lower priority (`-1`) than interactive control/input RPC streams (`10`) so human
+                    // clicks, keystrokes, and PLI requests never queue behind video keyframes.
+                    let _ = send.set_priority(-1);
+                    if send.write_all(&pkt.wire_bytes).await.is_ok() && send.finish().is_ok() {
+                        let stall_force_idr = send_force_idr.clone();
+                        tokio::spawn(async move {
+                            if tokio::time::timeout(drain_timeout, send.stopped())
+                                .await
+                                .is_err()
+                            {
+                                // Abandon multi-second stalled stream so quinn stops retransmitting
+                                // stale video bytes and emit a fresh full keyframe on the next frame!
+                                let _ = send.reset(1u32.into());
+                                stall_force_idr.store(true, Ordering::Release);
+                            }
+                            drop(inflight_guard);
+                        });
+                        continue;
+                    }
+                }
+                send_force_idr.store(true, Ordering::Release);
+                drop(inflight_guard);
+                if send_conn.close_reason().is_some() {
+                    break;
+                }
+                continue;
+            }
+
+            // Persistent per-GOP unidirectional stream (`ZTG1`):
+            // Distinguish transient `0.25 * cwnd` delayed-ACK pipelining of small H.264 P-frames /
+            // dirty-rect patches (`10~25ms`) from true HOL blocking (`rx_wire > 3` frames OR
+            // `total_send_backlog > 3` with oldest unsent frame aged `>= (0.6 * RTT).clamp(35ms, 160ms)`).
+            let now_inst = Instant::now();
+            let backlog_exceeded = match active_gop.as_mut() {
+                Some(gop) => {
+                    let hol = gop.should_reset_for_hol_backlog(
+                        cur_udp_tx,
+                        queued_including_pkt,
+                        now_inst,
+                        live_rtt,
+                    );
+                    let (cnt, head_wm) = gop.congested_unsent_state(cur_udp_tx, now_inst, live_rtt);
+                    store_gop_unsent(cnt, head_wm);
+                    hol
+                }
+                None => {
+                    store_gop_unsent(0, 0);
+                    queued_including_pkt > 3
+                }
+            };
+            let pli_pending_now = send_force_idr.load(Ordering::Acquire);
+            if pkt.is_pli_recovery || backlog_exceeded || (pli_pending_now && !pkt.is_keyframe) {
+                if let Some(old) = active_gop.take() {
+                    old.reset_now();
+                }
+                store_gop_unsent(0, 0);
+                if !pkt.is_keyframe {
+                    request_idr_for_dropped_delta(pkt.encode_gen);
+                    drop(inflight_guard);
                     continue;
                 }
             }
+
+            if pkt.is_keyframe || active_gop.is_none() {
+                if !pkt.is_keyframe {
+                    request_idr_for_dropped_delta(pkt.encode_gen);
+                    drop(inflight_guard);
+                    continue;
+                }
+                if let Some(old) = active_gop.take() {
+                    old.finish_gracefully();
+                }
+                store_gop_unsent(0, 0);
+                if let Ok(mut send) = send_conn.open_uni().await {
+                    if !send_uni_ready.swap(true, Ordering::AcqRel) {
+                        send_cursor_nudge.notify_one();
+                    }
+                    let _ = send.set_priority(-1);
+                    let framed = frame_gop_stream_packet(&pkt.wire_bytes, true);
+                    let pre_tx = send_conn.stats().udp_tx.bytes;
+                    if tokio::time::timeout(drain_timeout, send.write_all(&framed))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        let target_tx = pre_tx.saturating_add(framed.len() as u64);
+                        let gop = ActiveGopStream {
+                            stream: send,
+                            cancel_flag: Arc::new(AtomicBool::new(false)),
+                            cancel_notify: Arc::new(Notify::new()),
+                            keyframe_tx_watermark: target_tx,
+                            expected_udp_tx: target_tx,
+                            pending_tx_watermarks: VecDeque::from([(Instant::now(), target_tx)]),
+                        };
+                        store_gop_unsent(0, 0);
+                        gop.spawn_inflight_release(
+                            send_conn.clone(),
+                            target_tx,
+                            live_rtt,
+                            drain_timeout,
+                            send_force_idr.clone(),
+                            inflight_guard,
+                        );
+                        active_gop = Some(gop);
+                        continue;
+                    }
+                    let _ = send.reset(1u32.into());
+                }
+            } else if let Some(ref mut gop) = active_gop {
+                let wait_deadline = tokio::time::Instant::now() + drain_timeout;
+                let mut aborted = false;
+                loop {
+                    let st = send_conn.stats();
+                    let cur_tx = st.udp_tx.bytes;
+                    let now_loop = Instant::now();
+                    let loop_rtt = st.path.rtt;
+                    let wire_queued_now =
+                        1usize.saturating_add(send_backlog.load(Ordering::Acquire) as usize);
+                    let hol_now = gop.should_reset_for_hol_backlog(
+                        cur_tx,
+                        wire_queued_now,
+                        now_loop,
+                        loop_rtt,
+                    );
+                    let (cnt, head_wm) = gop.congested_unsent_state(cur_tx, now_loop, loop_rtt);
+                    store_gop_unsent(cnt, head_wm);
+                    if hol_now
+                        || send_force_idr.load(Ordering::Acquire)
+                        || tokio::time::Instant::now() >= wait_deadline
+                        || send_conn.close_reason().is_some()
+                    {
+                        aborted = true;
+                        break;
+                    }
+                    if gop.expected_udp_tx.saturating_sub(cur_tx) <= st.path.cwnd.max(64 * 1024) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                if aborted {
+                    if let Some(bad) = active_gop.take() {
+                        bad.reset_now();
+                    }
+                    store_gop_unsent(0, 0);
+                    request_idr_for_dropped_delta(pkt.encode_gen);
+                    drop(inflight_guard);
+                    if send_conn.close_reason().is_some() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let framed = frame_gop_stream_packet(&pkt.wire_bytes, false);
+                let pre_tx = send_conn.stats().udp_tx.bytes;
+                let base_tx = gop.expected_udp_tx.max(pre_tx);
+                if tokio::time::timeout(drain_timeout, gop.stream.write_all(&framed))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    let post_stats = send_conn.stats();
+                    let post_tx = post_stats.udp_tx.bytes;
+                    let post_rtt = post_stats.path.rtt;
+                    let target_tx = base_tx.saturating_add(framed.len() as u64);
+                    let enqueued_at = Instant::now();
+                    gop.expected_udp_tx = target_tx;
+                    let _ = gop.total_send_backlog(post_tx, 0);
+                    gop.pending_tx_watermarks.push_back((enqueued_at, target_tx));
+                    let (cnt, head_wm) = gop.congested_unsent_state(post_tx, enqueued_at, post_rtt);
+                    store_gop_unsent(cnt, head_wm);
+                    gop.spawn_inflight_release(
+                        send_conn.clone(),
+                        target_tx,
+                        post_rtt,
+                        drain_timeout,
+                        send_force_idr.clone(),
+                        inflight_guard,
+                    );
+                    continue;
+                }
+                if let Some(bad) = active_gop.take() {
+                    bad.reset_now();
+                }
+                store_gop_unsent(0, 0);
+            }
+
             send_force_idr.store(true, Ordering::Release);
+            send_kf.notify_one();
             drop(inflight_guard);
             if send_conn.close_reason().is_some() {
                 break;
             }
         }
+        if let Some(old) = active_gop.take() {
+            old.finish_gracefully();
+        }
     });
 
-    // Stage 2: Parallel SIMD Dirty-Rect & 4-Band Encoder (gated by live RTT concurrency window)
+    // Stage 2: Persistent dedicated `apus-enc` OS thread + async QUIC backpressure coordinator
+    // (eliminates per-frame `tokio::task::spawn_blocking` pool dispatch jitter & mutex contention).
+    let (enc_job_tx, enc_job_rx) = std::sync::mpsc::sync_channel::<EncodeWorkerJob>(1);
+    let worker_errors = fallback.clone();
+    let worker_reset_prev = reset_prev_canvas.clone();
+    let worker_ctrl = control;
+    let worker_last_cursor = last_sent_cursor;
+    let enc_thread_ok = std::thread::Builder::new()
+        .name("apus-enc".into())
+        .spawn(move || {
+            let _ = promote_encoder_thread_qos();
+            let mut hw_encoder: Option<Box<dyn HardwareVideoEncoder>> = None;
+            let mut prev_rgba: Option<Arc<zerotwo_capture::RgbaImage>> = None;
+            let mut prev_gpu_token: Option<(usize, u32, u32)> = None;
+
+            let clear_prev = |rgba_slot: &mut Option<Arc<zerotwo_capture::RgbaImage>>,
+                              gpu_slot: &mut Option<(usize, u32, u32)>| {
+                if let Some(old) = rgba_slot.take() {
+                    LiveFrame::Rgba(old).recycle();
+                }
+                *gpu_slot = None;
+            };
+
+            while let Ok(job) = enc_job_rx.recv() {
+                if worker_reset_prev.swap(false, Ordering::AcqRel) {
+                    clear_prev(&mut prev_rgba, &mut prev_gpu_token);
+                }
+
+                let EncodeWorkerJob {
+                    pixels,
+                    spec,
+                    policy,
+                    force_idr,
+                    settled,
+                    cur_pending_sharpen,
+                    cur_h264_p,
+                    next_fid,
+                    reply,
+                } = job;
+
+                let step_res = (|| -> Result<Option<UniEncodeStep>> {
+                    let want_hw_h264 = matches!(
+                        spec.codec,
+                        LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                    );
+                    let (img_w, img_h) = pixels.dimensions();
+                    let gpu_input = pixels.is_gpu();
+                    let (tok_id, _, _, _) = pixels.frame_token();
+
+                    let sample_kf_cursor = || {
+                        let shape = worker_ctrl.query_cursor_shape();
+                        let _ = worker_last_cursor.compare_exchange(
+                            RemoteCursorShape::WIRE_UNSPECIFIED,
+                            shape.to_wire_byte(),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                        shape
+                    };
+
+                    let mut is_reset = force_idr
+                        || if gpu_input {
+                            prev_gpu_token
+                                .is_none_or(|(_, pw, ph)| (pw, ph) != (img_w, img_h))
+                        } else {
+                            prev_rgba
+                                .as_ref()
+                                .is_none_or(|p| p.dimensions() != (img_w, img_h))
+                        };
+
+                    let dirty_mask = if is_reset {
+                        ALL_DIRTY_TILES_MASK
+                    } else if gpu_input {
+                        if prev_gpu_token == Some((tok_id, img_w, img_h)) {
+                            0
+                        } else {
+                            ALL_DIRTY_TILES_MASK
+                        }
+                    } else if let (Some(prev), Some(cur_arc)) =
+                        (prev_rgba.as_ref(), pixels.rgba())
+                    {
+                        if Arc::ptr_eq(prev, cur_arc) {
+                            0
+                        } else if want_hw_h264 && hw_encoder.is_some() {
+                            // 8-row sparse strided fast short-circuit pre-check + full verification
+                            if rgba_frames_equal_fast(prev, cur_arc) {
+                                0
+                            } else {
+                                ALL_DIRTY_TILES_MASK
+                            }
+                        } else {
+                            detect_dirty_tile_mask(prev, cur_arc)
+                        }
+                    } else {
+                        ALL_DIRTY_TILES_MASK
+                    };
+
+                    // 1. Hardware H.264 over reliable QUIC Unidirectional Stream (zero lost P-frames!)
+                    if gpu_input && worker_errors.lock().texture.is_some() {
+                        pixels.recycle();
+                        return Ok(None);
+                    }
+                    if want_hw_h264 && (hw_encoder.is_some() || is_hardware_h264_available()) {
+                        if hw_encoder.is_none() {
+                            match create_hardware_h264_encoder() {
+                                Ok(enc) => hw_encoder = Some(enc),
+                                Err(e) => worker_errors.lock().hardware = Some(format!("{e:#}")),
+                            }
+                        }
+                        if let Some(enc) = hw_encoder.as_mut() {
+                            enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
+                            let mut next_p = cur_h264_p;
+                            if dirty_mask != 0 {
+                                next_p = 0;
+                            } else if next_p < 3 {
+                                next_p += 1;
+                            } else {
+                                pixels.recycle();
+                                return Ok(None);
+                            }
+                            if is_reset {
+                                enc.force_keyframe();
+                            }
+                            let packet = enc.encode_live_frame(&pixels);
+                            if let Ok((is_kf, annex_b)) = packet {
+                                worker_errors.lock().hardware = None;
+                                if gpu_input {
+                                    // Never pin SCStream/WGC GPU surfaces across frames!
+                                    if let Some(old) = prev_rgba.take() {
+                                        LiveFrame::Rgba(old).recycle();
+                                    }
+                                    prev_gpu_token = Some((tok_id, img_w, img_h));
+                                    drop(pixels);
+                                } else if let LiveFrame::Rgba(cur_rgba) = pixels {
+                                    prev_gpu_token = None;
+                                    if let Some(old) = prev_rgba.replace(cur_rgba) {
+                                        LiveFrame::Rgba(old).recycle();
+                                    }
+                                }
+                                let frame = UniMediaFrame {
+                                    frame_id: next_fid,
+                                    codec: enc.codec(),
+                                    keyframe: is_kf,
+                                    stationary_sharpen: false,
+                                    width: img_w.min(u16::MAX as u32) as u16,
+                                    height: img_h.min(u16::MAX as u32) as u16,
+                                    rects: vec![MediaRect {
+                                        x: 0,
+                                        y: 0,
+                                        w: img_w.min(u16::MAX as u32) as u16,
+                                        h: img_h.min(u16::MAX as u32) as u16,
+                                        data: annex_b.into(),
+                                    }],
+                                    cursor_shape: (is_kf && !spec.hide_cursor)
+                                        .then(sample_kf_cursor),
+                                };
+                                return Ok(Some(UniEncodeStep {
+                                    is_keyframe: is_kf,
+                                    had_motion: dirty_mask != 0,
+                                    pending_sharpen: 0,
+                                    h264_pframes: next_p,
+                                    dimensions: (img_w, img_h),
+                                    wire_bytes: frame.encode(),
+                                }));
+                            } else if let Err(e) = packet {
+                                if gpu_input {
+                                    let label = if cfg!(target_os = "macos") {
+                                        format!("SCStream NV12 → VT: {e:#}")
+                                    } else {
+                                        format!("D3D11 → MFT: {e:#}")
+                                    };
+                                    worker_errors.lock().texture = Some(label);
+                                } else {
+                                    worker_errors.lock().hardware = Some(format!("H.264: {e:#}"));
+                                }
+                            }
+                            is_reset = true;
+                        }
+                        hw_encoder = None;
+                    } else {
+                        hw_encoder = None;
+                        if want_hw_h264 {
+                            worker_errors
+                                .lock()
+                                .hardware
+                                .get_or_insert_with(|| "H.264 hardware unavailable".into());
+                        } else {
+                            worker_errors.lock().hardware = None;
+                        }
+                    }
+
+                    // 2. Multi-Core Parallel SIMD Dirty-Rect & 4-Band JPEG / Lossless WebP Pipeline
+                    let LiveFrame::Rgba(cur_arc) = pixels else {
+                        worker_errors
+                            .lock()
+                            .texture
+                            .get_or_insert_with(|| "Hardware video texture input unavailable".into());
+                        clear_prev(&mut prev_rgba, &mut prev_gpu_token);
+                        return Ok(None);
+                    };
+                    prev_gpu_token = None;
+
+                    let (img_fmt, wire_codec) = match spec.codec {
+                        LiveMediaCodec::Webp => (ImageFormat::Webp, LiveMediaCodec::Webp),
+                        _ => (ImageFormat::Jpeg, LiveMediaCodec::Jpeg),
+                    };
+                    let is_lossless = img_fmt == ImageFormat::Webp;
+                    let fullscreen_bands = policy.fullscreen_bands;
+
+                    if is_reset {
+                        let init_q = if is_lossless {
+                            100
+                        } else {
+                            policy.keyframe_jpeg_quality
+                        };
+                        let bands =
+                            split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
+                        let out_rects =
+                            encode_rgba_rects_parallel(&cur_arc, &bands, img_fmt, init_q)?;
+                        if let Some(old) = prev_rgba.replace(cur_arc) {
+                            LiveFrame::Rgba(old).recycle();
+                        }
+                        let frame = UniMediaFrame {
+                            frame_id: next_fid,
+                            codec: wire_codec,
+                            keyframe: true,
+                            stationary_sharpen: false,
+                            width: img_w.min(u16::MAX as u32) as u16,
+                            height: img_h.min(u16::MAX as u32) as u16,
+                            rects: out_rects,
+                            cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
+                        };
+                        return Ok(Some(UniEncodeStep {
+                            is_keyframe: true,
+                            had_motion: true,
+                            pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
+                            h264_pframes: 0,
+                            dimensions: (img_w, img_h),
+                            wire_bytes: frame.encode(),
+                        }));
+                    }
+
+                    if dirty_mask != 0 {
+                        let dirty_count = dirty_mask.count_ones();
+                        if dirty_count > 34 {
+                            let motion_q = if is_lossless {
+                                100
+                            } else {
+                                policy.motion_jpeg_quality
+                            };
+                            let bands = split_fullscreen_into_parallel_bands(
+                                img_w,
+                                img_h,
+                                fullscreen_bands,
+                            );
+                            let out_rects =
+                                encode_rgba_rects_parallel(&cur_arc, &bands, img_fmt, motion_q)?;
+                            if let Some(old) = prev_rgba.replace(cur_arc) {
+                                LiveFrame::Rgba(old).recycle();
+                            }
+                            let frame = UniMediaFrame {
+                                frame_id: next_fid,
+                                codec: wire_codec,
+                                keyframe: true,
+                                stationary_sharpen: false,
+                                width: img_w.min(u16::MAX as u32) as u16,
+                                height: img_h.min(u16::MAX as u32) as u16,
+                                rects: out_rects,
+                                cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
+                            };
+                            return Ok(Some(UniEncodeStep {
+                                is_keyframe: true,
+                                had_motion: true,
+                                pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
+                                h264_pframes: 0,
+                                dimensions: (img_w, img_h),
+                                wire_bytes: frame.encode(),
+                            }));
+                        }
+
+                        let coarse_rects = merge_tile_mask_to_rects(dirty_mask, img_w, img_h);
+                        let (patch_q, next_sharpen) = if is_lossless {
+                            (100, 0)
+                        } else if dirty_count <= 6 {
+                            (policy.local_patch_jpeg_quality, cur_pending_sharpen)
+                        } else {
+                            (policy.motion_jpeg_quality, cur_pending_sharpen | dirty_mask)
+                        };
+
+                        let tile_rects = if let Some(prev) = prev_rgba.as_ref() {
+                            let tight =
+                                tighten_dirty_rects_mcu_aligned(prev, &cur_arc, &coarse_rects);
+                            if tight.is_empty() {
+                                coarse_rects
+                            } else {
+                                tight
+                            }
+                        } else {
+                            coarse_rects
+                        };
+
+                        let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
+                        let out_rects =
+                            encode_rgba_rects_parallel(&cur_arc, &tile_rects, img_fmt, patch_q)?;
+                        if let Some(old) = prev_rgba.replace(cur_arc) {
+                            LiveFrame::Rgba(old).recycle();
+                        }
+                        let frame = UniMediaFrame {
+                            frame_id: next_fid,
+                            codec: wire_codec,
+                            keyframe: false,
+                            stationary_sharpen: false,
+                            width: img_w.min(u16::MAX as u32) as u16,
+                            height: img_h.min(u16::MAX as u32) as u16,
+                            rects: out_rects,
+                            cursor_shape: None,
+                        };
+                        return Ok(Some(UniEncodeStep {
+                            is_keyframe: false,
+                            had_motion: true,
+                            pending_sharpen: next_sharpen,
+                            h264_pframes: 0,
+                            dimensions: (img_w, img_h),
+                            wire_bytes: frame.encode(),
+                        }));
+                    }
+
+                    // Stationary settle pass: upgrade touched tiles to Q96 4:4:4
+                    if cur_pending_sharpen != 0 && settled {
+                        let (batch_mask, remaining_mask) = if policy.sharpen_batch_tiles < 48 {
+                            let mut picked = 0u64;
+                            let mut count = 0u32;
+                            for bit_idx in 0..48 {
+                                let bit = 1u64 << bit_idx;
+                                if (cur_pending_sharpen & bit) != 0 {
+                                    picked |= bit;
+                                    count += 1;
+                                    if count >= policy.sharpen_batch_tiles {
+                                        break;
+                                    }
+                                }
+                            }
+                            (picked, cur_pending_sharpen & !picked)
+                        } else {
+                            (cur_pending_sharpen, 0u64)
+                        };
+                        let tile_rects = merge_tile_mask_to_rects(batch_mask, img_w, img_h);
+                        let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
+                        let out_rects = encode_rgba_rects_parallel(
+                            &cur_arc,
+                            &tile_rects,
+                            img_fmt,
+                            policy.stationary_sharpen_quality,
+                        )?;
+                        if let Some(old) = prev_rgba.replace(cur_arc) {
+                            LiveFrame::Rgba(old).recycle();
+                        }
+                        let frame = UniMediaFrame {
+                            frame_id: next_fid,
+                            codec: wire_codec,
+                            keyframe: false,
+                            stationary_sharpen: true,
+                            width: img_w.min(u16::MAX as u32) as u16,
+                            height: img_h.min(u16::MAX as u32) as u16,
+                            rects: out_rects,
+                            cursor_shape: None,
+                        };
+                        return Ok(Some(UniEncodeStep {
+                            is_keyframe: false,
+                            had_motion: false,
+                            pending_sharpen: remaining_mask,
+                            h264_pframes: 0,
+                            dimensions: (img_w, img_h),
+                            wire_bytes: frame.encode(),
+                        }));
+                    }
+
+                    LiveFrame::Rgba(cur_arc).recycle();
+                    Ok(None)
+                })();
+
+                let enc_name = hw_encoder.as_ref().map(|enc| enc.name().to_owned());
+                let _ = reply.send((step_res, enc_name));
+            }
+            clear_prev(&mut prev_rgba, &mut prev_gpu_token);
+        });
+
+    if enc_thread_ok.is_err() {
+        stop_flag.store(true, Ordering::Release);
+        frame_pacer.wake();
+        sender_handle.abort();
+        return;
+    }
+
     let enc_conn = media_conn.clone();
     let enc_inflight = inflight;
     let enc_rtt_us = shared_rtt_us;
     let enc_latest = latest_raw;
     let enc_ready = raw_ready_notify.clone();
     let enc_spec = spec_shared.clone();
-    let enc_prev = prev_canvas.clone();
     let enc_force_idr = media_force_idr.clone();
     let enc_idle = idle_streak.clone();
     let enc_frame_seq = frame_seq;
-    let enc_ctrl = control;
-    let enc_last_cursor = last_sent_cursor;
     let enc_limit = motion_limit.clone();
+    let enc_h264_dim = h264_dim_cap.clone();
+    let enc_eff_fps = shared_effective_fps.clone();
+    let enc_backlog = wire_backlog;
+    let enc_gop_unsent = gop_unsent_backlog;
+    let enc_gop_unsent_head_tx = gop_unsent_head_tx;
+    let enc_last_idr_gen = last_idr_encode_gen;
     let encoder_handle = tokio::spawn(async move {
-        let hw_encoder: Arc<Mutex<Option<Box<dyn HardwareVideoEncoder>>>> =
-            Arc::new(Mutex::new(None));
+        let enc_job_tx = enc_job_tx;
+        let mut next_encode_gen: u64 = 0;
         let mut pending_sharpen_mask: u64 = 0;
         let mut stationary_h264_pframes: u8 = 0;
         let mut last_motion_at = tokio::time::Instant::now();
         let mut budget = MotionBudget::default();
+        let mut h264_rate = H264RateController::default();
+        let mut avg_frame_bytes: u64 = 32 * 1024;
+        let mut ewma_blocked_ms: f64 = 0.0;
+        let init_path = enc_conn.stats().path;
+        let mut prev_lost_packets: u64 = init_path.lost_packets;
+        let mut prev_sent_packets: u64 = init_path.sent_packets;
+        let mut idr_warmup_until: Option<Instant> =
+            Some(Instant::now() + idr_warmup_window(init_path.rtt));
         let mut sample_start = Instant::now();
         let mut encoded = 0u32;
         let mut encoding = Duration::ZERO;
@@ -2452,19 +3636,20 @@ async fn run_overlapped_uni_media_pipeline(
 
             // Apply backpressure before taking the latest snapshot. Never drop
             // an already encoded delta that a later frame may depend on.
-            let (mut inflight_guard, policy) = loop {
+            let (mut inflight_guard, mut policy, live_snap) = loop {
                 if enc_conn.close_reason().is_some() {
                     return;
                 }
                 let notified = enc_inflight.notify.notified();
-                let path = enc_conn.stats().path;
+                let conn_stats = enc_conn.stats();
+                let path = conn_stats.path;
                 let live_rtt = path.rtt;
                 enc_rtt_us.store(
                     live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
                     Ordering::Relaxed,
                 );
                 let cur_spec = *enc_spec.lock();
-                let pol = compute_adaptive_media_policy(
+                let base_pol = compute_adaptive_media_policy(
                     live_rtt,
                     cur_spec.fps,
                     cur_spec.max_dimension,
@@ -2472,6 +3657,27 @@ async fn run_overlapped_uni_media_pipeline(
                 );
                 let cur_frames = enc_inflight.frames.load(Ordering::Acquire);
                 let cur_bytes = enc_inflight.bytes.load(Ordering::Acquire);
+                let head_wm = enc_gop_unsent_head_tx.load(Ordering::Acquire);
+                let live_gop_unsent = if head_wm > 0 && conn_stats.udp_tx.bytes < head_wm {
+                    enc_gop_unsent.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                let snap = CongestionSnapshot {
+                    cwnd: path.cwnd,
+                    rtt: live_rtt,
+                    avg_frame_bytes,
+                    blocked_ms: ewma_blocked_ms.round().clamp(0.0, f64::from(u16::MAX)) as u16,
+                    lost_packets_delta: path.lost_packets.saturating_sub(prev_lost_packets),
+                    sent_packets_delta: path.sent_packets.saturating_sub(prev_sent_packets),
+                    inflight_frames: cur_frames,
+                    backlog_frames: enc_backlog
+                        .load(Ordering::Relaxed)
+                        .saturating_add(live_gop_unsent)
+                        .min(u32::from(u16::MAX)) as u16,
+                };
+                let pol = apply_congestion_and_bdp_to_policy(base_pol, snap);
+                enc_eff_fps.store(pol.effective_fps, Ordering::Relaxed);
                 // Allow a small margin for delayed ACKs. A single large keyframe
                 // always makes progress, even during congestion recovery.
                 let byte_budget =
@@ -2486,6 +3692,7 @@ async fn run_overlapped_uni_media_pipeline(
                             reserved_bytes: 0,
                         },
                         pol,
+                        snap,
                     );
                 }
                 tokio::select! {
@@ -2496,6 +3703,15 @@ async fn run_overlapped_uni_media_pipeline(
 
             let waited = started.elapsed();
             blocked += waited;
+            if !idr_warmup_until.is_some_and(|until| Instant::now() < until) {
+                let waited_ms = waited.as_secs_f64() * 1000.0;
+                ewma_blocked_ms = ewma_blocked_ms * 0.75 + waited_ms * 0.25;
+            }
+            let cur_path = enc_conn.stats().path;
+            if cur_path.sent_packets.saturating_sub(prev_sent_packets) >= 64 {
+                prev_lost_packets = cur_path.lost_packets;
+                prev_sent_packets = cur_path.sent_packets;
+            }
             let (pixels, captured_spec, backend, capture_error) = loop {
                 let notified = enc_ready.notified();
                 if let Some(img) = enc_latest.lock().take() {
@@ -2512,28 +3728,29 @@ async fn run_overlapped_uni_media_pipeline(
             let (spec, force_idr) = {
                 let current = enc_spec.lock();
                 if captured_spec != *current {
+                    pixels.recycle();
                     continue;
                 }
                 (*current, enc_force_idr.swap(false, Ordering::AcqRel))
             };
-            let enc_slot = hw_encoder.clone();
-            let errors = fallback.clone();
+            next_encode_gen = next_encode_gen.saturating_add(1);
+            let cur_encode_gen = next_encode_gen;
+            if force_idr {
+                enc_last_idr_gen.store(cur_encode_gen, Ordering::Release);
+            }
+            if matches!(
+                spec.codec,
+                LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+            ) {
+                let (pw, ph) = pixels.dimensions();
+                let mut snap_for_h264 = live_snap;
+                snap_for_h264.blocked_ms =
+                    ewma_blocked_ms.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+                policy.h264_max_bitrate_bps =
+                    h264_rate.update(Instant::now(), pw, ph, snap_for_h264);
+                enc_h264_dim.store(h264_rate.resolution_cap(), Ordering::Relaxed);
+            }
             let gpu_input = pixels.is_gpu();
-            let prev_slot = enc_prev.clone();
-            let ctrl_for_kf = enc_ctrl.clone();
-            let last_cur_for_kf = enc_last_cursor.clone();
-            let sample_kf_cursor = move || {
-                let shape = ctrl_for_kf.query_cursor_shape();
-                let _ = last_cur_for_kf.compare_exchange(
-                    RemoteCursorShape::WIRE_UNSPECIFIED,
-                    shape.to_wire_byte(),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                shape
-            };
-            // Don't send a large JPEG refinement at the temporary size just
-            // before the full-resolution keyframe replaces it.
             let settled = enc_limit.load(Ordering::Relaxed) == u32::MAX
                 && last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
             let cur_pending_sharpen = if force_idr { 0 } else { pending_sharpen_mask };
@@ -2545,298 +3762,26 @@ async fn run_overlapped_uni_media_pipeline(
             let next_fid = enc_frame_seq.load(Ordering::Relaxed);
 
             let encode_start = Instant::now();
-            let uni_res = tokio::task::spawn_blocking(move || -> Result<Option<UniEncodeStep>> {
-                let want_hw_h264 = matches!(
-                    spec.codec,
-                    LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
-                );
-                let (img_w, img_h) = pixels.dimensions();
-                let prev_opt = prev_slot.lock().clone();
-
-                let mut is_reset = force_idr
-                    || prev_opt.as_ref().is_none_or(|p| {
-                        p.dimensions() != (img_w, img_h) || p.is_gpu() != gpu_input
-                    });
-                let dirty_mask = if is_reset {
-                    ALL_DIRTY_TILES_MASK
-                } else if let Some(prev) = prev_opt.as_ref() {
-                    if prev.same_frame(&pixels) {
-                        0
-                    } else if let (Some(prev), Some(cur_arc)) = (prev.rgba(), pixels.rgba()) {
-                        // Video uses a single full-frame reference. Stop at the
-                        // first change instead of walking all 48 bitmap tiles.
-                        if want_hw_h264 && enc_slot.lock().is_some() {
-                            if prev.as_raw() == cur_arc.as_raw() {
-                                0
-                            } else {
-                                ALL_DIRTY_TILES_MASK
-                            }
-                        } else {
-                            detect_dirty_tile_mask(prev, cur_arc)
-                        }
-                    } else {
-                        ALL_DIRTY_TILES_MASK
-                    }
-                } else {
-                    ALL_DIRTY_TILES_MASK
-                };
-
-                // 1. Hardware H.264 over reliable QUIC Unidirectional Stream (zero lost P-frames!)
-                if gpu_input && errors.lock().texture.is_some() {
-                    return Ok(None);
-                }
-                if want_hw_h264 && (enc_slot.lock().is_some() || is_hardware_h264_available()) {
-                    let mut enc_guard = enc_slot.lock();
-                    if enc_guard.is_none() {
-                        match create_hardware_h264_encoder() {
-                            Ok(enc) => *enc_guard = Some(enc),
-                            Err(e) => errors.lock().hardware = Some(format!("{e:#}")),
-                        }
-                    }
-                    if let Some(enc) = enc_guard.as_mut() {
-                        enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
-                        let mut next_p = cur_h264_p;
-                        if dirty_mask != 0 {
-                            next_p = 0;
-                        } else if next_p < 3 {
-                            next_p += 1;
-                        } else {
-                            pixels.recycle();
-                            return Ok(None);
-                        }
-                        if is_reset {
-                            enc.force_keyframe();
-                        }
-                        let packet = enc.encode_live_frame(&pixels);
-                        if let Ok((is_kf, annex_b)) = packet {
-                            errors.lock().hardware = None;
-                            let frame = UniMediaFrame {
-                                frame_id: next_fid,
-                                codec: enc.codec(),
-                                keyframe: is_kf,
-                                stationary_sharpen: false,
-                                width: img_w.min(u16::MAX as u32) as u16,
-                                height: img_h.min(u16::MAX as u32) as u16,
-                                rects: vec![MediaRect {
-                                    x: 0,
-                                    y: 0,
-                                    w: img_w.min(u16::MAX as u32) as u16,
-                                    h: img_h.min(u16::MAX as u32) as u16,
-                                    data: annex_b,
-                                }],
-                                cursor_shape: (is_kf && !spec.hide_cursor).then(&sample_kf_cursor),
-                            };
-                            return Ok(Some(UniEncodeStep {
-                                is_keyframe: is_kf,
-                                had_motion: dirty_mask != 0,
-                                pending_sharpen: 0,
-                                h264_pframes: next_p,
-                                candidate_canvas: pixels,
-                                wire_bytes: frame.encode(),
-                            }));
-                        } else if let Err(e) = packet {
-                            if gpu_input {
-                                errors.lock().texture = Some(format!("D3D11 → MFT: {e:#}"));
-                            } else {
-                                errors.lock().hardware = Some(format!("H.264: {e:#}"));
-                            }
-                        }
-                        // The controller may still be waiting for a video frame.
-                        // A partial bitmap cannot safely reference that canvas.
-                        is_reset = true;
-                    }
-                    *enc_guard = None;
-                } else {
-                    *enc_slot.lock() = None;
-                    if want_hw_h264 {
-                        errors
-                            .lock()
-                            .hardware
-                            .get_or_insert_with(|| "H.264 hardware unavailable".into());
-                    } else {
-                        errors.lock().hardware = None;
-                    }
-                }
-
-                // 2. Multi-Core Parallel SIMD Dirty-Rect & 4-Band JPEG / Lossless WebP Pipeline
-                let Some(cur_arc) = pixels.rgba() else {
-                    // The failed GPU picture cannot serve as a bitmap reference.
-                    // Request CPU pixels from WGC and bootstrap a new stream.
-                    errors
-                        .lock()
-                        .texture
-                        .get_or_insert_with(|| "MFT texture input unavailable".into());
-                    *prev_slot.lock() = None;
-                    return Ok(None);
-                };
-                let (img_fmt, wire_codec) = match spec.codec {
-                    LiveMediaCodec::Webp => (ImageFormat::Webp, LiveMediaCodec::Webp),
-                    _ => (ImageFormat::Jpeg, LiveMediaCodec::Jpeg),
-                };
-                let is_lossless = img_fmt == ImageFormat::Webp;
-                let fullscreen_bands = policy.fullscreen_bands;
-
-                if is_reset {
-                    let init_q = if is_lossless {
-                        100
-                    } else {
-                        policy.keyframe_jpeg_quality
-                    };
-                    let bands =
-                        split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
-                    let out_rects = encode_rgba_rects_parallel(cur_arc, &bands, img_fmt, init_q)?;
-                    let frame = UniMediaFrame {
-                        frame_id: next_fid,
-                        codec: wire_codec,
-                        keyframe: true,
-                        stationary_sharpen: false,
-                        width: img_w.min(u16::MAX as u32) as u16,
-                        height: img_h.min(u16::MAX as u32) as u16,
-                        rects: out_rects,
-                        cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
-                    };
-                    return Ok(Some(UniEncodeStep {
-                        is_keyframe: true,
-                        had_motion: true,
-                        pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
-                        h264_pframes: 0,
-                        candidate_canvas: pixels,
-                        wire_bytes: frame.encode(),
-                    }));
-                }
-
-                if dirty_mask != 0 {
-                    let dirty_count = dirty_mask.count_ones();
-                    if dirty_count > 34 {
-                        let motion_q = if is_lossless {
-                            100
-                        } else {
-                            policy.motion_jpeg_quality
-                        };
-                        let bands =
-                            split_fullscreen_into_parallel_bands(img_w, img_h, fullscreen_bands);
-                        let out_rects =
-                            encode_rgba_rects_parallel(cur_arc, &bands, img_fmt, motion_q)?;
-                        let frame = UniMediaFrame {
-                            frame_id: next_fid,
-                            codec: wire_codec,
-                            keyframe: true,
-                            stationary_sharpen: false,
-                            width: img_w.min(u16::MAX as u32) as u16,
-                            height: img_h.min(u16::MAX as u32) as u16,
-                            rects: out_rects,
-                            cursor_shape: (!spec.hide_cursor).then(sample_kf_cursor),
-                        };
-                        return Ok(Some(UniEncodeStep {
-                            is_keyframe: true,
-                            had_motion: true,
-                            pending_sharpen: if is_lossless { 0 } else { ALL_DIRTY_TILES_MASK },
-                            h264_pframes: 0,
-                            candidate_canvas: pixels,
-                            wire_bytes: frame.encode(),
-                        }));
-                    }
-
-                    let coarse_rects = merge_tile_mask_to_rects(dirty_mask, img_w, img_h);
-                    let (patch_q, next_sharpen) = if is_lossless {
-                        (100, 0)
-                    } else if dirty_count <= 6 {
-                        // Preserve prior coarse sharpen debt so full tiles still upgrade to Q96 4:4:4 after settling!
-                        (policy.local_patch_jpeg_quality, cur_pending_sharpen)
-                    } else {
-                        (policy.motion_jpeg_quality, cur_pending_sharpen | dirty_mask)
-                    };
-
-                    // A scrolling window can span many tiles while leaving broad
-                    // unchanged borders. Trim those too, keeping coarse sharpen debt.
-                    let tile_rects = if let Some(prev) = prev_opt.as_ref().and_then(LiveFrame::rgba)
-                    {
-                        let tight = tighten_dirty_rects_mcu_aligned(prev, cur_arc, &coarse_rects);
-                        if tight.is_empty() {
-                            coarse_rects
-                        } else {
-                            tight
-                        }
-                    } else {
-                        coarse_rects
-                    };
-
-                    let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
-                    let out_rects =
-                        encode_rgba_rects_parallel(cur_arc, &tile_rects, img_fmt, patch_q)?;
-                    let frame = UniMediaFrame {
-                        frame_id: next_fid,
-                        codec: wire_codec,
-                        keyframe: false,
-                        stationary_sharpen: false,
-                        width: img_w.min(u16::MAX as u32) as u16,
-                        height: img_h.min(u16::MAX as u32) as u16,
-                        rects: out_rects,
-                        cursor_shape: None,
-                    };
-                    return Ok(Some(UniEncodeStep {
-                        is_keyframe: false,
-                        had_motion: true,
-                        pending_sharpen: next_sharpen,
-                        h264_pframes: 0,
-                        candidate_canvas: pixels,
-                        wire_bytes: frame.encode(),
-                    }));
-                }
-
-                // Stationary settle pass: upgrade touched tiles to Q96 4:4:4 (batched on high-RTT paths)
-                if cur_pending_sharpen != 0 && settled {
-                    let (batch_mask, remaining_mask) = if policy.sharpen_batch_tiles < 48 {
-                        let mut picked = 0u64;
-                        let mut count = 0u32;
-                        for bit_idx in 0..48 {
-                            let bit = 1u64 << bit_idx;
-                            if (cur_pending_sharpen & bit) != 0 {
-                                picked |= bit;
-                                count += 1;
-                                if count >= policy.sharpen_batch_tiles {
-                                    break;
-                                }
-                            }
-                        }
-                        (picked, cur_pending_sharpen & !picked)
-                    } else {
-                        (cur_pending_sharpen, 0u64)
-                    };
-                    let tile_rects = merge_tile_mask_to_rects(batch_mask, img_w, img_h);
-                    // A full-screen settle pass otherwise merges into one slow
-                    // JPEG, holding up the next motion frame on the encoder.
-                    let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
-                    let out_rects = encode_rgba_rects_parallel(
-                        cur_arc,
-                        &tile_rects,
-                        img_fmt,
-                        policy.stationary_sharpen_quality,
-                    )?;
-                    let frame = UniMediaFrame {
-                        frame_id: next_fid,
-                        codec: wire_codec,
-                        keyframe: false,
-                        stationary_sharpen: true,
-                        width: img_w.min(u16::MAX as u32) as u16,
-                        height: img_h.min(u16::MAX as u32) as u16,
-                        rects: out_rects,
-                        cursor_shape: None,
-                    };
-                    return Ok(Some(UniEncodeStep {
-                        is_keyframe: false,
-                        had_motion: false,
-                        pending_sharpen: remaining_mask,
-                        h264_pframes: 0,
-                        candidate_canvas: pixels,
-                        wire_bytes: frame.encode(),
-                    }));
-                }
-
-                pixels.recycle();
-                Ok(None)
-            })
-            .await;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if enc_job_tx
+                .send(EncodeWorkerJob {
+                    pixels,
+                    spec,
+                    policy,
+                    force_idr,
+                    settled,
+                    cur_pending_sharpen,
+                    cur_h264_p,
+                    next_fid,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                break;
+            }
+            let Ok((uni_res, hw_enc_name)) = reply_rx.await else {
+                break;
+            };
 
             let encode_time = encode_start.elapsed();
             if *enc_spec.lock() != spec {
@@ -2846,51 +3791,88 @@ async fn run_overlapped_uni_media_pipeline(
                 continue;
             }
             let since_motion = last_motion_at.elapsed();
-            if matches!(&uni_res, Ok(Ok(None))) && since_motion >= Duration::from_millis(350) {
+            if matches!(&uni_res, Ok(None)) && since_motion >= Duration::from_millis(350) {
                 enc_limit.store(u32::MAX, Ordering::Relaxed);
                 budget = MotionBudget::default();
             }
             match uni_res {
-                Ok(Ok(Some(step))) => {
+                Ok(Some(step)) => {
                     encoding += encode_time;
                     encoded += 1;
-                    if step.had_motion {
-                        last_motion_at = tokio::time::Instant::now();
-                        let (w, h) = step.candidate_canvas.dimensions();
-                        if force_idr {
-                            budget = MotionBudget::default();
-                        } else if let Some(limit) = budget.observe(
-                            since_motion,
-                            waited + encode_time,
-                            policy.effective_fps,
-                            w.max(h),
-                        ) {
+                    let frame_len = (step.wire_bytes.len() as u64).max(1024);
+                    avg_frame_bytes = (avg_frame_bytes * 3 + frame_len) / 4;
+                    let is_video_codec = matches!(
+                        spec.codec,
+                        LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
+                    );
+                    let is_idr_event = force_idr || (is_video_codec && step.is_keyframe);
+                    if is_idr_event {
+                        idr_warmup_until =
+                            Some(Instant::now() + idr_warmup_window(live_snap.rtt));
+                        budget = MotionBudget::default();
+                    } else if step.had_motion {
+                        let now_inst = Instant::now();
+                        let in_idr_warmup = idr_warmup_until.is_some_and(|until| now_inst < until);
+                        let hw_video_active = is_video_codec && hw_enc_name.is_some();
+                        // Exempt `waited` inside the post-IDR `max(500ms, 6 * RTT)` warmup window
+                        // so initial IDR / QUIC BBR slow-start cwnd drain never falsely downscales 4K;
+                        // for hardware H.264, `H264RateController` adapts bitrate to network `waited`
+                        // first and steps down resolution only after hitting the bitrate floor.
+                        let accounted_busy = if in_idr_warmup || hw_video_active {
+                            encode_time
+                        } else {
+                            waited + encode_time
+                        };
+                        let (w, h) = step.dimensions;
+                        let maybe_limit = if hw_video_active {
+                            budget.observe_hw_encoder(
+                                since_motion,
+                                encode_time,
+                                policy.effective_fps,
+                                w.max(h),
+                            )
+                        } else {
+                            budget.observe(
+                                since_motion,
+                                accounted_busy,
+                                policy.effective_fps,
+                                w.max(h),
+                            )
+                        };
+                        if let Some(limit) = maybe_limit {
                             enc_limit.fetch_min(limit, Ordering::Relaxed);
                         }
                     }
+                    if step.had_motion {
+                        last_motion_at = tokio::time::Instant::now();
+                    }
                     pending_sharpen_mask = step.pending_sharpen;
                     stationary_h264_pframes = step.h264_pframes;
-                    let old_prev = enc_prev.lock().replace(step.candidate_canvas);
-                    if let Some(old) = old_prev {
-                        old.recycle();
-                    }
                     enc_idle.store(0, Ordering::Relaxed);
                     enc_frame_seq.fetch_add(1, Ordering::Relaxed);
 
                     inflight_guard.reserve_bytes(step.wire_bytes.len());
+                    enc_backlog.fetch_add(1, Ordering::AcqRel);
                     if tx_wire
                         .send(OutboundUniFrame {
+                            encode_gen: cur_encode_gen,
                             is_keyframe: step.is_keyframe,
+                            is_pli_recovery: force_idr,
+                            supports_gop_stream: spec.supports_gop_stream,
                             wire_bytes: step.wire_bytes,
                             inflight_guard,
                         })
                         .await
                         .is_err()
                     {
+                        enc_backlog.fetch_sub(1, Ordering::AcqRel);
                         break;
                     }
                 }
                 _ => {
+                    if force_idr {
+                        enc_force_idr.store(true, Ordering::Release);
+                    }
                     enc_idle.fetch_add(1, Ordering::Relaxed);
                     drop(inflight_guard);
                 }
@@ -2908,9 +3890,10 @@ async fn run_overlapped_uni_media_pipeline(
                     blocked_ms: avg(blocked),
                 };
                 let _ = enc_conn.send_datagram(stats.encode());
-                let name = hw_encoder.lock().as_ref().map(|enc| enc.name().to_owned());
-                let conversion = if name.is_none() {
+                let conversion = if hw_enc_name.is_none() {
                     "CPU"
+                } else if gpu_input && cfg!(target_os = "macos") {
+                    "NV12 IOSurface (zero-copy)"
                 } else if gpu_input {
                     "D3D11 BGRA → NV12"
                 } else if cfg!(windows) {
@@ -2918,7 +3901,7 @@ async fn run_overlapped_uni_media_pipeline(
                 } else {
                     "RGBA"
                 };
-                let encoder = name.unwrap_or_else(|| match spec.codec {
+                let encoder = hw_enc_name.unwrap_or_else(|| match spec.codec {
                     LiveMediaCodec::Webp => "WebP".into(),
                     _ => "JPEG".into(),
                 });
@@ -2954,7 +3937,7 @@ async fn run_overlapped_uni_media_pipeline(
 
     let _cleanup = PipelineCleanupGuard {
         stop_flag,
-        slot_cvar: slot_cvar.clone(),
+        pacer: frame_pacer.clone(),
         handles: vec![encoder_handle, sender_handle],
     };
 
@@ -2966,7 +3949,7 @@ async fn run_overlapped_uni_media_pipeline(
             _ = media_kf.notified() => {
                 media_force_idr.store(true, Ordering::Release);
                 idle_streak.store(0, Ordering::Relaxed);
-                slot_cvar.notify_all();
+                frame_pacer.wake();
             }
             changed = rx.changed() => {
                 if changed.is_err() {
@@ -2982,11 +3965,13 @@ async fn run_overlapped_uni_media_pipeline(
                 let mut current = spec_shared.lock();
                 *current = next_spec;
                 motion_limit.store(u32::MAX, Ordering::Relaxed);
-                *prev_canvas.lock() = None;
+                h264_dim_cap.store(u32::MAX, Ordering::Relaxed);
+                shared_effective_fps.store(next_spec.fps.clamp(1, 60), Ordering::Relaxed);
+                reset_prev_canvas.store(true, Ordering::Release);
                 idle_streak.store(0, Ordering::Relaxed);
                 media_force_idr.store(true, Ordering::Release);
                 drop(current);
-                slot_cvar.notify_all();
+                frame_pacer.wake();
             }
         }
     }
@@ -3028,13 +4013,21 @@ mod tests {
             assert!(
                 u64::from(p.max_inflight_frames) * 1000 >= (rtt + 25) * u64::from(p.effective_fps)
             );
-            assert!(p.max_inflight_frames <= 8);
+            assert!(p.max_inflight_frames <= 16);
+            assert_eq!(p.fullscreen_bands, 4);
             assert_eq!(
                 compute_adaptive_media_policy(Duration::from_millis(rtt), 15, 1920, 80)
                     .effective_fps,
                 15
             );
         }
+        // Uncongested 65ms..150ms paths are no longer pure-RTT hard-capped to 36~48 FPS
+        for uncongested_rtt in [65, 100, 150] {
+            let p =
+                compute_adaptive_media_policy(Duration::from_millis(uncongested_rtt), 60, 3840, 92);
+            assert_eq!(p.effective_fps, 60);
+        }
+
         let high_derp = compute_adaptive_media_policy(Duration::from_millis(240), 60, 3840, 92);
         assert_eq!(high_derp.effective_max_dimension, 1152);
         assert_eq!(high_derp.effective_fps, 24);
@@ -3042,7 +4035,7 @@ mod tests {
         assert!(high_derp.h264_max_bitrate_bps.is_some());
 
         let elevated = compute_adaptive_media_policy(Duration::from_millis(120), 60, 3840, 92);
-        assert!(elevated.effective_fps >= 30);
+        assert_eq!(elevated.effective_fps, 60);
         assert!(elevated.effective_max_dimension <= 1440);
         assert!(elevated.keyframe_jpeg_quality <= 56);
 
@@ -3056,6 +4049,312 @@ mod tests {
         assert_eq!(direct_p2p.stationary_sharpen_quality, 96);
         assert_eq!(direct_p2p.sharpen_batch_tiles, 48);
         assert!(direct_p2p.h264_max_bitrate_bps.is_none());
+    }
+
+    #[test]
+    fn congestion_bdp_policy_h264_rate_deadband_idr_warmup_and_overlay_server_profile() {
+        // 1. BDP expands `max_inflight_frames` up to 16 on uncongested WAN and steps down FPS only on congestion
+        let base = compute_adaptive_media_policy(Duration::from_millis(80), 60, 3840, 90);
+        let uncongested = apply_congestion_and_bdp_to_policy(
+            base,
+            CongestionSnapshot {
+                cwnd: 1024 * 1024,
+                rtt: Duration::from_millis(80),
+                avg_frame_bytes: 48 * 1024,
+                blocked_ms: 2,
+                lost_packets_delta: 0,
+                sent_packets_delta: 200,
+                inflight_frames: 6,
+                backlog_frames: 0,
+            },
+        );
+        assert_eq!(uncongested.max_inflight_frames, 16);
+        assert_eq!(uncongested.effective_fps, 60);
+
+        let congested = apply_congestion_and_bdp_to_policy(
+            base,
+            CongestionSnapshot {
+                cwnd: 192 * 1024,
+                rtt: Duration::from_millis(80),
+                avg_frame_bytes: 48 * 1024,
+                blocked_ms: 20,
+                lost_packets_delta: 5,
+                sent_packets_delta: 100,
+                inflight_frames: 8,
+                backlog_frames: 5,
+            },
+        );
+        assert!(congested.effective_fps < 60);
+
+        // 2. H.264 smooth bitrate controller: >= 15% deadband & >= 400ms minimum interval, downscaling only at floor
+        let mut rc = H264RateController::default();
+        let t0 = Instant::now();
+        let init_bps = rc
+            .update(
+                t0,
+                3840,
+                2160,
+                CongestionSnapshot {
+                    cwnd: 256 * 1024,
+                    rtt: Duration::from_millis(80),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Within 400ms (`t0 + 150ms`), even a 3x cwnd jump must NOT reset hardware VBV
+        let early_bps = rc
+            .update(
+                t0 + Duration::from_millis(150),
+                3840,
+                2160,
+                CongestionSnapshot {
+                    cwnd: 768 * 1024,
+                    rtt: Duration::from_millis(80),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(early_bps, init_bps);
+        // After >= 400ms, a <15% change stays within deadband
+        let tiny_change = rc
+            .update(
+                t0 + Duration::from_millis(450),
+                3840,
+                2160,
+                CongestionSnapshot {
+                    cwnd: 265 * 1024,
+                    rtt: Duration::from_millis(80),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(tiny_change, init_bps);
+        assert_eq!(rc.resolution_cap(), u32::MAX);
+
+        // Sustained severe congestion driving bitrate to floor eventually steps down H.264 resolution
+        let mut t = t0 + Duration::from_millis(900);
+        for _ in 0..8 {
+            let _ = rc.update(
+                t,
+                3840,
+                2160,
+                CongestionSnapshot {
+                    cwnd: 16 * 1024,
+                    rtt: Duration::from_millis(180),
+                    blocked_ms: 45,
+                    lost_packets_delta: 6,
+                    sent_packets_delta: 80,
+                    ..Default::default()
+                },
+            );
+            t += Duration::from_millis(450);
+        }
+        assert!(rc.resolution_cap() <= 2560);
+
+        // 3. IDR warmup window `max(500ms, 6 * RTT)` prevents 15ms RTT 4K slow-start false downscaling
+        assert_eq!(
+            idr_warmup_window(Duration::from_millis(15)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            idr_warmup_window(Duration::from_millis(120)),
+            Duration::from_millis(720)
+        );
+        let mut budget = MotionBudget::default();
+        // Simulate 10 frames during 500ms IDR warmup on 4K @ 15ms RTT where `waited = 36ms` (BBR slow-start)
+        // and `encode_time = 4ms`: with `waited` exempted (`accounted_busy = 4ms`), 4K is NOT downscaled!
+        for _ in 0..10 {
+            assert_eq!(
+                budget.observe(Duration::from_millis(40), Duration::from_millis(4), 60, 3840),
+                None
+            );
+        }
+
+        // 4. Server incoming path profile selects `VirtualOverlay` (no >1200B PMTUD) for Tailscale/EasyTier
+        assert_eq!(
+            select_incoming_server_path_profile("100.101.12.9:51820".parse().unwrap(), None),
+            TransportPathProfile::VirtualOverlay
+        );
+        assert_eq!(
+            select_incoming_server_path_profile(
+                "192.168.1.50:54000".parse().unwrap(),
+                Some("10.126.126.2".parse().unwrap()),
+            ),
+            TransportPathProfile::VirtualOverlay
+        );
+        assert_eq!(
+            select_incoming_server_path_profile(
+                "192.168.1.50:54000".parse().unwrap(),
+                Some("192.168.1.20".parse().unwrap()),
+            ),
+            TransportPathProfile::DirectPhysical
+        );
+
+        // 5. Persistent GOP `> 3` send backlog distinguishes normal `0.25 * cwnd` delayed-ACK
+        //    pipelining (`10~25ms` residence) from true HOL congestion (`rx_wire > 3` OR oldest
+        //    unsent watermark aged `>= (0.6 * live_rtt).clamp(35ms, 160ms)`):
+        assert_eq!(
+            gop_hol_stall_threshold(Duration::from_millis(15)),
+            Duration::from_millis(35)
+        );
+        assert_eq!(
+            gop_hol_stall_threshold(Duration::from_millis(100)),
+            Duration::from_millis(60)
+        );
+        assert_eq!(
+            gop_hol_stall_threshold(Duration::from_millis(320)),
+            Duration::from_millis(160)
+        );
+
+        let base_t = Instant::now();
+        let watermarks = VecDeque::from([
+            (base_t, 90_000u64),
+            (base_t + Duration::from_millis(8), 96_000),
+            (base_t + Duration::from_millis(16), 102_000),
+        ]);
+        // Uncongested: `udp_tx.bytes` already transmitted all 3 frames (`130_000 >= 102_000`) -> backlog = 1 (`<= 3`)
+        assert_eq!(
+            compute_gop_total_send_backlog(&mut watermarks.clone(), 130_000, 1),
+            1
+        );
+        assert!(!should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            130_000,
+            1,
+            base_t + Duration::from_millis(80),
+            Duration::from_millis(100),
+        ));
+
+        // Normal `1.25 * cwnd` pipelining: 3 small frames parked in `0.25 * cwnd` for `22ms` waiting for
+        // delayed ACK + 1 newly encoded frame (`total_send_backlog == 4 > 3`), MUST NOT false-reset!
+        let mut fresh_pipelined = watermarks.clone();
+        assert_eq!(
+            compute_gop_total_send_backlog(&mut fresh_pipelined, 30_000, 1),
+            4
+        );
+        assert!(!should_reset_gop_for_hol_backlog(
+            &mut fresh_pipelined,
+            30_000,
+            1,
+            base_t + Duration::from_millis(22),
+            Duration::from_millis(100),
+        ));
+        assert!(!should_reset_gop_for_hol_backlog(
+            &mut fresh_pipelined,
+            30_000,
+            1,
+            base_t + Duration::from_millis(22),
+            Duration::from_millis(15),
+        ));
+
+        // `rx_wire` channel itself queued `> 3` frames (`queued_wire_frames == 4 > 3`) -> immediate HOL reset!
+        assert!(should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            130_000,
+            4,
+            base_t + Duration::from_millis(10),
+            Duration::from_millis(100),
+        ));
+
+        // Genuine HOL stall: oldest unsent frame in Quinn `SendStream` exceeded stall threshold
+        // (`>= 35ms` on 15ms RTT; `>= 60ms` on 100ms RTT) while `total_send_backlog == 4 > 3` -> HOL reset!
+        assert!(should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            30_000,
+            1,
+            base_t + Duration::from_millis(35),
+            Duration::from_millis(15),
+        ));
+        assert!(!should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            30_000,
+            1,
+            base_t + Duration::from_millis(50),
+            Duration::from_millis(100),
+        ));
+        assert!(should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            30_000,
+            1,
+            base_t + Duration::from_millis(60),
+            Duration::from_millis(100),
+        ));
+        // Once the first frame (`90_000`) drains onto UDP (`cur_udp_tx = 92_000`), remaining backlog is `2 + 1 = 3 <= 3` -> no reset!
+        assert!(!should_reset_gop_for_hol_backlog(
+            &mut watermarks.clone(),
+            92_000,
+            1,
+            base_t + Duration::from_millis(75),
+            Duration::from_millis(100),
+        ));
+
+        // Initial GOP keyframe `1.04 * cwnd` (`104 KB` on `100 KB` cwnd @ 100ms RTT) + 4 small `4 KB`
+        // P-frames/patches inside `0.25 * cwnd` at `t = 67ms..84ms` before the keyframe's first ACK
+        // can physically return (`100ms`) MUST NOT abort the in-flight keyframe (`< 135ms`), and only
+        // resets if genuinely stalled `>= 135ms` (`1.0 * RTT + 35ms`); once `cur_udp_tx >= 104_000`,
+        // steady-state delta frames immediately enforce the fast `60ms` (`0.6 * RTT`) threshold!
+        let kf_plus_pframes = VecDeque::from([
+            (base_t, 104_000u64),
+            (base_t + Duration::from_millis(17), 108_000),
+            (base_t + Duration::from_millis(34), 112_000),
+            (base_t + Duration::from_millis(51), 116_000),
+        ]);
+        assert!(!should_reset_gop_for_hol_backlog_with_keyframe(
+            &mut kf_plus_pframes.clone(),
+            104_000,
+            100_000,
+            1,
+            base_t + Duration::from_millis(67),
+            Duration::from_millis(100),
+        ));
+        assert!(!should_reset_gop_for_hol_backlog_with_keyframe(
+            &mut kf_plus_pframes.clone(),
+            104_000,
+            100_000,
+            1,
+            base_t + Duration::from_millis(84),
+            Duration::from_millis(100),
+        ));
+        assert_eq!(
+            compute_gop_congested_unsent_state(
+                &kf_plus_pframes,
+                104_000,
+                100_000,
+                base_t + Duration::from_millis(84),
+                Duration::from_millis(100),
+            ),
+            (0, 0)
+        );
+        assert!(should_reset_gop_for_hol_backlog_with_keyframe(
+            &mut kf_plus_pframes.clone(),
+            104_000,
+            100_000,
+            1,
+            base_t + Duration::from_millis(135),
+            Duration::from_millis(100),
+        ));
+        // Head-watermark fencing: once `cur_udp_tx` drains past a stalled head frame (`>= 90_000`),
+        // `compute_gop_congested_unsent_state` drops to `(0, 0)` immediately if remaining frames are fresh.
+        assert_eq!(
+            compute_gop_congested_unsent_state(
+                &watermarks,
+                0,
+                30_000,
+                base_t + Duration::from_millis(62),
+                Duration::from_millis(100),
+            ),
+            (3, 90_000)
+        );
+        assert_eq!(
+            compute_gop_congested_unsent_state(
+                &watermarks,
+                0,
+                92_000,
+                base_t + Duration::from_millis(62),
+                Duration::from_millis(100),
+            ),
+            (0, 0)
+        );
     }
 
     #[test]

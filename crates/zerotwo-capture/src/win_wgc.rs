@@ -18,10 +18,14 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
+        Foundation::LUID,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIDevice},
+            Dxgi::{
+                Common::*, CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
+                IDXGIFactory1,
+            },
             Gdi::HMONITOR,
         },
         System::WinRT::{
@@ -36,6 +40,30 @@ pub struct GpuFrame {
     pub(crate) device: ID3D11Device,
     pub(crate) texture: ID3D11Texture2D,
     pub(crate) size: (u32, u32),
+    pub(crate) adapter_luid: Option<LUID>,
+}
+
+const NV12_RING_SLOTS: usize = 4;
+
+unsafe fn find_adapter_for_monitor(hmonitor: HMONITOR) -> Option<(IDXGIAdapter1, LUID)> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+    for i in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        for j in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(j) }) else {
+                break;
+            };
+            if let Ok(desc) = unsafe { output.GetDesc() }
+                && desc.Monitor == hmonitor
+            {
+                let luid = unsafe { adapter.GetDesc1() }.ok().map(|d| d.AdapterLuid)?;
+                return Some((adapter, luid));
+            }
+        }
+    }
+    None
 }
 
 struct Apartment;
@@ -54,6 +82,7 @@ pub(super) struct Capture {
     closed: Arc<AtomicBool>,
     ready: mpsc::Receiver<()>,
     device: ID3D11Device,
+    adapter_luid: Option<LUID>,
     context: ID3D11DeviceContext,
     readback: Readback,
     processor: Option<Processor>,
@@ -89,13 +118,15 @@ impl Capture {
                 .id()?,
         };
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForMonitor(HMONITOR(id as usize as _))? };
+        let hmonitor = HMONITOR(id as usize as _);
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor)? };
+        let matched_adapter = unsafe { find_adapter_for_monitor(hmonitor) };
         let (mut device, mut context) = (None, None);
+        let mut adapter_luid = None;
         let conversion_error = unsafe {
-            let mut create = |driver, flags| {
+            let mut create_on = |adapter: Option<&IDXGIAdapter>, driver, flags| {
                 D3D11CreateDevice(
-                    None,
+                    adapter,
                     driver,
                     Default::default(),
                     flags,
@@ -107,20 +138,46 @@ impl Capture {
                 )
             };
             let bgra = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            match create(
-                D3D_DRIVER_TYPE_HARDWARE,
-                bgra | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            )
-            .or_else(|_| create(D3D_DRIVER_TYPE_HARDWARE, bgra))
+            let matched_ok = if let Some((ref adapter1, luid)) = matched_adapter
+                && let Ok(base_adapter) = adapter1.cast::<IDXGIAdapter>()
             {
-                Ok(()) => None,
-                Err(e) => {
-                    // A virtual desktop can expose WGC but no D3D hardware.
-                    // Use change-driven capture with a software D3D device;
-                    // never advertise WARP as GPU conversion.
-                    create(D3D_DRIVER_TYPE_WARP, bgra)
-                        .context("WGC hardware and WARP unavailable")?;
-                    Some(format!("WGC WARP: D3D11 hardware unavailable ({e})"))
+                // Win32 rule: explicit `pAdapter` requires `D3D_DRIVER_TYPE_UNKNOWN`.
+                if create_on(
+                    Some(&base_adapter),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    bgra | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                )
+                .or_else(|_| create_on(Some(&base_adapter), D3D_DRIVER_TYPE_UNKNOWN, bgra))
+                .is_ok()
+                {
+                    adapter_luid = Some(luid);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if matched_ok {
+                None
+            } else {
+                match create_on(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    bgra | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                )
+                .or_else(|_| create_on(None, D3D_DRIVER_TYPE_HARDWARE, bgra))
+                {
+                    Ok(()) => None,
+                    Err(e) => {
+                        // A virtual desktop can expose WGC but no D3D hardware.
+                        // Use change-driven capture with a software D3D device;
+                        // never advertise WARP as GPU conversion.
+                        create_on(None, D3D_DRIVER_TYPE_WARP, bgra)
+                            .context("WGC hardware and WARP unavailable")?;
+                        Some(format!("WGC WARP: D3D11 hardware unavailable ({e})"))
+                    }
                 }
             }
         };
@@ -133,6 +190,11 @@ impl Capture {
                 .SetMultithreadProtected(true);
         }
         let dxgi: IDXGIDevice = device.cast()?;
+        if adapter_luid.is_none() && conversion_error.is_none() {
+            adapter_luid = unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }
+                .ok()
+                .map(|d| d.AdapterLuid);
+        }
         let runtime: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -169,6 +231,7 @@ impl Capture {
             closed_token,
             ready,
             device,
+            adapter_luid,
             context,
             readback: Readback::default(),
             processor: None,
@@ -275,12 +338,13 @@ impl Capture {
         {
             self.processor = Some(Processor::new(&self.device, &self.context, input, output)?);
         }
-        let processor = self.processor.as_ref().unwrap();
-        let texture = processor.blit(&self.device, texture)?;
+        let processor = self.processor.as_mut().unwrap();
+        let texture = processor.blit(texture)?;
         Ok(GpuFrame {
             device: self.device.clone(),
             texture,
             size: output,
+            adapter_luid: self.adapter_luid,
         })
     }
 }
@@ -292,6 +356,8 @@ struct Processor {
     context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    slots: [(ID3D11Texture2D, ID3D11VideoProcessorOutputView); NV12_RING_SLOTS],
+    cursor: usize,
 }
 
 impl Processor {
@@ -343,6 +409,48 @@ impl Processor {
                 &processor,
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             );
+
+            // Pre-allocate 4-slot NV12 texture + VideoProcessorOutputView ring pool so steady-state
+            // 60fps conversion performs zero D3D11 resource allocations while keeping in-flight async
+            // MFT input surfaces untouched across up to 3 buffered credits.
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: output.0,
+                Height: output.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut ring_vec = Vec::with_capacity(NV12_RING_SLOTS);
+            for _ in 0..NV12_RING_SLOTS {
+                let mut texture = None;
+                device.CreateTexture2D(&tex_desc, None, Some(&mut texture))?;
+                let texture = texture.context("missing NV12 ring texture")?;
+                let mut target = None;
+                video.CreateVideoProcessorOutputView(
+                    &texture,
+                    &enumerator,
+                    &view_desc,
+                    Some(&mut target),
+                )?;
+                let target = target.context("missing NV12 ring output view")?;
+                ring_vec.push((texture, target));
+            }
+            let slots: [(ID3D11Texture2D, ID3D11VideoProcessorOutputView); NV12_RING_SLOTS] =
+                ring_vec
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("NV12 ring slot count mismatch"))?;
+
             Ok(Self {
                 input,
                 output,
@@ -350,11 +458,13 @@ impl Processor {
                 context,
                 enumerator,
                 processor,
+                slots,
+                cursor: 0,
             })
         }
     }
 
-    fn blit(&self, device: &ID3D11Device, bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    fn blit(&mut self, bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         unsafe {
             let mut input = None;
             self.video.CreateVideoProcessorInputView(
@@ -366,39 +476,9 @@ impl Processor {
                 },
                 Some(&mut input),
             )?;
-            // An async MFT can retain an input sample even after ProcessOutput.
-            // Give each submitted picture its own ref-counted output resource.
-            let mut texture = None;
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: self.output.0,
-                    Height: self.output.1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut texture),
-            )?;
-            let texture = texture.context("missing NV12 texture")?;
-            let mut target = None;
-            self.video.CreateVideoProcessorOutputView(
-                &texture,
-                &self.enumerator,
-                &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                },
-                Some(&mut target),
-            )?;
-            let target = target.context("missing NV12 output view")?;
+            let slot_idx = self.cursor;
+            self.cursor = (self.cursor + 1) % NV12_RING_SLOTS;
+            let (texture, target) = &self.slots[slot_idx];
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(input),
@@ -406,13 +486,13 @@ impl Processor {
             };
             let result = self.context.VideoProcessorBlt(
                 &self.processor,
-                &target,
+                target,
                 0,
                 std::slice::from_ref(&stream),
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result?;
-            Ok(texture)
+            Ok(texture.clone())
         }
     }
 }

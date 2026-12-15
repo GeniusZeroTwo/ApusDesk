@@ -12,19 +12,26 @@ use std::{
     ptr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
+        Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HANDLE, LUID, S_OK},
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::*,
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+        },
     },
-    core::{GUID, HRESULT, Interface},
+    core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR},
 };
+
+/// Official Windows SDK `mfapi.h` `MFT_ENUM_ADAPTER_LUID` (`{1d39518c-e220-4da8-a07f-ba172552d6b1}`).
+const MFT_ENUM_ADAPTER_LUID_ATTR: GUID = GUID::from_u128(0x1d39518c_e220_4da8_a07f_ba172552d6b1);
 
 // Avoid launching a COM worker for every JPEG on machines without hardware
 // encoders, missing Media Feature Pack, or exhausted hardware sessions.
@@ -46,6 +53,13 @@ impl Request {
     fn device(&self) -> Option<&ID3D11Device> {
         match &self.image {
             LiveFrame::Nv12(frame) => Some(&frame.device),
+            LiveFrame::Rgba(_) => None,
+        }
+    }
+
+    fn adapter_luid(&self) -> Option<LUID> {
+        match &self.image {
+            LiveFrame::Nv12(frame) => frame.adapter_luid,
             LiveFrame::Rgba(_) => None,
         }
     }
@@ -75,27 +89,45 @@ impl Encoder {
                         }
                         let mf = platform.as_ref().unwrap();
                         let size = job.image.dimensions();
-                        if session
-                            .as_ref()
-                            .is_some_and(|s| s.size != size || s.device.as_ref() != job.device())
-                        {
+                        let target_luid = job.adapter_luid();
+                        if session.as_ref().is_some_and(|s| {
+                            s.size != size
+                                || s.device.as_ref() != job.device()
+                                || s.adapter_luid != target_luid
+                        }) {
                             session = None;
                         }
                         if let Some(s) = &mut session {
                             if s.reconfigure(&job) {
-                                return s.encode(mf, &job);
+                                match s.encode(mf, &job) {
+                                    Ok(pkt) => return Ok(pkt),
+                                    Err(_) if job.force => {
+                                        // Driver accepted `CODECAPI_AVEncVideoForceKeyFrame` but
+                                        // failed to emit IDR in-band; rebuild session below so an
+                                        // immediate IDR is produced without tripping global backoff!
+                                        session = None;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            } else {
+                                // Only reached when `job.force` keyframe request is unsupported
+                                // on the running session; rebuild session cleanly for a fresh IDR.
+                                session = None;
                             }
-                            // Drivers may not allow live bitrate changes or
-                            // forcing an IDR. Reopen with the desired settings.
-                            session = None;
                         }
-                        // Try the next adapter if activation, type negotiation
-                        // or the first real low-latency encode fails.
+                        // Try the matching physical adapter first; fall back to next hardware MFT
+                        // if activation, type negotiation or the first real low-latency encode fails.
                         let mut last_error = anyhow::anyhow!("no hardware NV12/H.264 MFT");
-                        for activate in mf.devices()? {
-                            let opened =
-                                Session::open(mf, activate, size, job.bitrate, job.device())
-                                    .and_then(|mut s| s.encode(mf, &job).map(|pkt| (s, pkt)));
+                        for activate in mf.devices(target_luid)? {
+                            let opened = Session::open(
+                                mf,
+                                activate,
+                                size,
+                                job.bitrate,
+                                job.device(),
+                                target_luid,
+                            )
+                            .and_then(|mut s| s.encode(mf, &job).map(|pkt| (s, pkt)));
                             match opened {
                                 Ok((s, pkt)) => {
                                     session = Some(s);
@@ -191,6 +223,7 @@ type Shutdown = unsafe extern "system" fn() -> HRESULT;
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 type Buffer = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
 type CreateManager = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
+type CreateAttributes = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
 type WrapTexture =
     unsafe extern "system" fn(*const GUID, *mut c_void, u32, i32, *mut *mut c_void) -> HRESULT;
 type Enumerate = unsafe extern "system" fn(
@@ -201,11 +234,22 @@ type Enumerate = unsafe extern "system" fn(
     *mut *mut Option<IMFActivate>,
     *mut u32,
 ) -> HRESULT;
+type Enumerate2 = unsafe extern "system" fn(
+    GUID,
+    u32,
+    *const MFT_REGISTER_TYPE_INFO,
+    *const MFT_REGISTER_TYPE_INFO,
+    *mut c_void,
+    *mut *mut Option<IMFActivate>,
+    *mut u32,
+) -> HRESULT;
 
 struct Platform {
     dll: Library,
     shutdown: Shutdown,
     enumerate: Enumerate,
+    enumerate2: Option<Enumerate2>,
+    create_attributes: Option<CreateAttributes>,
     media_type: Create,
     sample: Create,
     buffer: Buffer,
@@ -218,6 +262,11 @@ impl Platform {
             let startup = *dll.get::<Startup>(b"MFStartup")?;
             let shutdown = *dll.get::<Shutdown>(b"MFShutdown")?;
             let enumerate = *dll.get::<Enumerate>(b"MFTEnumEx")?;
+            let enumerate2 = dll.get::<Enumerate2>(b"MFTEnum2").ok().map(|f| *f);
+            let create_attributes = dll
+                .get::<CreateAttributes>(b"MFCreateAttributes")
+                .ok()
+                .map(|f| *f);
             let media_type = *dll.get::<Create>(b"MFCreateMediaType")?;
             let sample = *dll.get::<Create>(b"MFCreateSample")?;
             let buffer = *dll.get::<Buffer>(b"MFCreateMemoryBuffer")?;
@@ -230,6 +279,8 @@ impl Platform {
                 dll,
                 shutdown,
                 enumerate,
+                enumerate2,
+                create_attributes,
                 media_type,
                 sample,
                 buffer,
@@ -237,19 +288,67 @@ impl Platform {
         }
     }
 
-    fn devices(&self) -> Result<Vec<IMFActivate>> {
+    fn devices(&self, adapter_luid: Option<LUID>) -> Result<Vec<IMFActivate>> {
         let video = |subtype| MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
-        let mut list = ptr::null_mut();
-        let mut count = 0;
+        let in_info = video(MFVideoFormat_NV12);
+        let out_info = video(MFVideoFormat_H264);
+        let flags = (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER).0 as u32;
+
         unsafe {
+            let mut matched_via_enum2 = Vec::new();
+            if let (Some(luid), Some(enum2), Some(create_attrs)) =
+                (adapter_luid, self.enumerate2, self.create_attributes)
+            {
+                let mut raw_attrs = ptr::null_mut();
+                if create_attrs(&mut raw_attrs, 1).is_ok() && !raw_attrs.is_null() {
+                    let attrs = IMFAttributes::from_raw(raw_attrs);
+                    let luid_bytes = std::slice::from_raw_parts(
+                        (&luid as *const LUID).cast::<u8>(),
+                        std::mem::size_of::<LUID>(),
+                    );
+                    if attrs
+                        .SetBlob(&MFT_ENUM_ADAPTER_LUID_ATTR, luid_bytes)
+                        .is_ok()
+                    {
+                        let mut list = ptr::null_mut();
+                        let mut count = 0;
+                        if enum2(
+                            MFT_CATEGORY_VIDEO_ENCODER,
+                            flags,
+                            &in_info,
+                            &out_info,
+                            attrs.as_raw(),
+                            &mut list,
+                            &mut count,
+                        )
+                        .is_ok()
+                            && !list.is_null()
+                        {
+                            matched_via_enum2 =
+                                std::slice::from_raw_parts_mut(list, count as usize)
+                                    .iter_mut()
+                                    .filter_map(Option::take)
+                                    .collect();
+                            CoTaskMemFree(Some(list.cast()));
+                        }
+                    }
+                }
+            }
+
+            if !matched_via_enum2.is_empty() {
+                return Ok(matched_via_enum2);
+            }
+
+            let mut list = ptr::null_mut();
+            let mut count = 0;
             (self.enumerate)(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                (MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER).0 as u32,
-                &video(MFVideoFormat_NV12),
-                &video(MFVideoFormat_H264),
+                flags,
+                &in_info,
+                &out_info,
                 &mut list,
                 &mut count,
             )
@@ -258,12 +357,45 @@ impl Platform {
                 return Ok(Vec::new());
             }
             // Take ownership of every COM reference before freeing the array.
-            let devices = std::slice::from_raw_parts_mut(list, count as usize)
+            let devices: Vec<IMFActivate> = std::slice::from_raw_parts_mut(list, count as usize)
                 .iter_mut()
                 .filter_map(Option::take)
                 .collect();
             CoTaskMemFree(Some(list.cast()));
-            Ok(devices)
+
+            let Some(luid) = adapter_luid else {
+                return Ok(devices);
+            };
+            let luid_bytes = std::slice::from_raw_parts(
+                (&luid as *const LUID).cast::<u8>(),
+                std::mem::size_of::<LUID>(),
+            );
+            let mut exact = Vec::with_capacity(devices.len());
+            let mut hinted = Vec::new();
+            let mut other = Vec::new();
+            for act in devices {
+                let mut blob = [0u8; std::mem::size_of::<LUID>()];
+                let mut copied = 0u32;
+                if act
+                    .GetBlob(&MFT_ENUM_ADAPTER_LUID_ATTR, &mut blob, Some(&mut copied))
+                    .is_ok()
+                    && copied as usize == blob.len()
+                {
+                    if blob == luid_bytes {
+                        exact.push(act);
+                    } else {
+                        other.push(act);
+                    }
+                } else {
+                    // Bind vendor MFT activation attribute to the WGC D3D11 adapter LUID
+                    // so multi-GPU NVENC / QSV / AMF opens on the same physical GPU.
+                    let _ = act.SetBlob(&MFT_ENUM_ADAPTER_LUID_ATTR, luid_bytes);
+                    hinted.push(act);
+                }
+            }
+            exact.extend(hinted);
+            exact.extend(other);
+            Ok(exact)
         }
     }
 
@@ -349,14 +481,149 @@ impl Drop for Activation {
     }
 }
 
+/// Reference-counted COM `IMFAsyncCallback` signaling an auto-reset Win32 `HANDLE` when an
+/// async MFT delivers `METransformNeedInput` / `METransformHaveOutput` via `BeginGetEvent`.
+///
+/// The Win32 `signal_event` handle is closed exclusively when the COM reference count reaches
+/// zero, so an in-flight Media Foundation work-queue callback stays 100% memory- and handle-safe
+/// even if `Session::wait` hits its 120ms/300ms timeout and drops `Session`.
+#[derive(Default)]
+struct AsyncSignalerState {
+    abandoned: bool,
+    completed: Option<IMFAsyncResult>,
+}
+
+#[repr(C)]
+struct AsyncEventSignaler {
+    vtbl: *const IMFAsyncCallback_Vtbl,
+    refs: AtomicU32,
+    signal_event: HANDLE,
+    state: Mutex<AsyncSignalerState>,
+}
+
+static ASYNC_EVENT_SIGNALER_VTBL: IMFAsyncCallback_Vtbl = IMFAsyncCallback_Vtbl {
+    base__: IUnknown_Vtbl {
+        QueryInterface: AsyncEventSignaler::query_interface,
+        AddRef: AsyncEventSignaler::add_ref,
+        Release: AsyncEventSignaler::release,
+    },
+    GetParameters: AsyncEventSignaler::get_parameters,
+    Invoke: AsyncEventSignaler::invoke,
+};
+
+impl AsyncEventSignaler {
+    unsafe fn new() -> Result<(*const Self, IMFAsyncCallback)> {
+        let signal_event = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
+        ensure!(!signal_event.is_invalid(), "CreateEventW returned invalid handle");
+        let raw = Box::into_raw(Box::new(Self {
+            vtbl: &ASYNC_EVENT_SIGNALER_VTBL,
+            refs: AtomicU32::new(1),
+            signal_event,
+            state: Mutex::new(AsyncSignalerState::default()),
+        }));
+        let callback = unsafe { IMFAsyncCallback::from_raw(raw.cast()) };
+        Ok((raw, callback))
+    }
+
+    unsafe extern "system" fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        interface: *mut *mut c_void,
+    ) -> HRESULT {
+        if interface.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        let iid_ref = unsafe { &*iid };
+        if *iid_ref == IUnknown::IID || *iid_ref == IMFAsyncCallback::IID {
+            unsafe {
+                Self::add_ref(this);
+                *interface = this;
+            }
+            S_OK
+        } else {
+            unsafe {
+                *interface = ptr::null_mut();
+            }
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let sig = unsafe { &*this.cast::<Self>() };
+        sig.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let sig = unsafe { &*this.cast::<Self>() };
+        let prev = sig.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let boxed = unsafe { Box::from_raw(this.cast::<Self>()) };
+            unsafe {
+                let _ = CloseHandle(boxed.signal_event);
+            }
+            drop(boxed);
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    unsafe extern "system" fn get_parameters(
+        _this: *mut c_void,
+        _pdwflags: *mut u32,
+        _pdwqueue: *mut u32,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    unsafe extern "system" fn invoke(this: *mut c_void, pasyncresult: *mut c_void) -> HRESULT {
+        let sig = unsafe { &*this.cast::<Self>() };
+        {
+            let mut state = sig.state.lock();
+            if !state.abandoned
+                && let Some(borrowed) = unsafe { IMFAsyncResult::from_raw_borrowed(&pasyncresult) }
+            {
+                state.completed = Some(borrowed.clone());
+            }
+        }
+        unsafe {
+            let _ = SetEvent(sig.signal_event);
+        }
+        S_OK
+    }
+}
+
+struct AsyncEventWaiter {
+    signaler: *const AsyncEventSignaler,
+    callback: IMFAsyncCallback,
+    pending: bool,
+}
+
+impl Drop for AsyncEventWaiter {
+    fn drop(&mut self) {
+        // Break any `AsyncEventSignaler -> IMFAsyncResult -> IMFAsyncCallback` COM reference cycle
+        // if an async callback completed after timeout or fires during `ShutdownObject()`.
+        unsafe {
+            let mut state = (*self.signaler).state.lock();
+            state.abandoned = true;
+            state.completed = None;
+        }
+    }
+}
+
 struct Session {
+    // Drop `async_waiter` BEFORE `_activation` (`ShutdownObject()`) so late/aborted callbacks
+    // observe `abandoned == true` and never retain `IMFAsyncResult`.
+    async_waiter: Option<AsyncEventWaiter>,
     _activation: Activation,
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
+    supports_dynamic_bitrate: bool,
     name: Arc<str>,
     _manager: Option<IMFDXGIDeviceManager>,
     device: Option<ID3D11Device>,
+    adapter_luid: Option<LUID>,
     input: u32,
     output: u32,
     credits: u32,
@@ -373,6 +640,7 @@ impl Session {
         size: (u32, u32),
         bitrate: u32,
         device: Option<&ID3D11Device>,
+        adapter_luid: Option<LUID>,
     ) -> Result<Self> {
         let activation = Activation(activate);
         unsafe {
@@ -390,11 +658,19 @@ impl Session {
             };
             let transform: IMFTransform = activation.0.ActivateObject()?;
             let attrs = transform.GetAttributes()?;
-            let events = if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+            let (events, async_waiter) = if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
                 attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-                Some(transform.cast()?)
+                let (signaler, callback) = AsyncEventSignaler::new()?;
+                (
+                    Some(transform.cast()?),
+                    Some(AsyncEventWaiter {
+                        signaler,
+                        callback,
+                        pending: false,
+                    }),
+                )
             } else {
-                None
+                (None, None)
             };
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             let manager = if let Some(device) = device {
@@ -441,9 +717,12 @@ impl Session {
                 name,
                 _manager: manager,
                 device: device.cloned(),
+                adapter_luid,
                 transform,
                 events,
+                async_waiter,
                 codec,
+                supports_dynamic_bitrate: true,
                 input,
                 output,
                 credits: 0,
@@ -457,22 +736,48 @@ impl Session {
 
     // Asynchronous MFTs issue credits for subsequent pictures before the
     // previous output arrives. Save them; never submit dummy frames to drain.
+    // Driven by `BeginGetEvent` + Win32 Event `WaitForSingleObject` with strict
+    // 120ms / 300ms timeout bounds (never `INFINITE` and zero 250us busy polling).
     fn wait(&mut self, output: bool) -> Result<()> {
-        let Some(events) = &self.events else {
+        let (Some(events), Some(waiter)) = (&self.events, &mut self.async_waiter) else {
             return Ok(());
         };
-        let deadline =
-            Instant::now() + Duration::from_millis(if self.index == 0 { 300 } else { 120 });
+        let timeout_cap_ms: u64 = if self.index == 0 { 300 } else { 120 };
+        let deadline = Instant::now() + Duration::from_millis(timeout_cap_ms);
         while output || self.credits == 0 {
-            ensure!(Instant::now() < deadline, "MFT event timed out");
+            let now = Instant::now();
+            ensure!(now < deadline, "MFT event timed out");
             unsafe {
-                let event = match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                        std::thread::sleep(Duration::from_micros(250));
+                let sig = &*waiter.signaler;
+                let event = if let Some(async_res) = sig.state.lock().completed.take() {
+                    waiter.pending = false;
+                    events.EndGetEvent(&async_res)?
+                } else if !waiter.pending {
+                    match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                        Ok(ev) => ev,
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            events.BeginGetEvent(&waiter.callback, Option::<&IUnknown>::None)?;
+                            waiter.pending = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                } else {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        bail!("MFT event timed out");
+                    }
+                    let wait_ms = (rem.as_millis().min(u128::from(timeout_cap_ms)) as u32).max(1);
+                    let _ = WaitForSingleObject(sig.signal_event, wait_ms);
+                    if let Some(async_res) = sig.state.lock().completed.take() {
+                        waiter.pending = false;
+                        events.EndGetEvent(&async_res)?
+                    } else {
+                        ensure!(Instant::now() < deadline, "MFT event timed out");
                         continue;
                     }
-                    other => other?,
                 };
+
                 event.GetStatus()?.ok()?;
                 let kind = event.GetType()? as i32;
                 if kind == METransformNeedInput.0 {
@@ -488,24 +793,32 @@ impl Session {
     }
 
     fn reconfigure(&mut self, job: &Request) -> bool {
-        if !job.force && self.bitrate == job.bitrate {
+        if self.bitrate != job.bitrate && self.supports_dynamic_bitrate {
+            if let Some(api) = &self.codec {
+                if unsafe {
+                    api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &job.bitrate.into())
+                }
+                .is_ok()
+                {
+                    self.bitrate = job.bitrate;
+                } else {
+                    // Driver does not allow mid-stream dynamic bitrate updates: mark unsupported
+                    // for this session and keep reusing the running MFT without tearing down!
+                    self.supports_dynamic_bitrate = false;
+                }
+            } else {
+                self.supports_dynamic_bitrate = false;
+            }
+        }
+        if !job.force {
             return true;
         }
-        let Some(api) = &self.codec else { return false };
+        let Some(api) = &self.codec else {
+            return false;
+        };
         unsafe {
-            if self.bitrate != job.bitrate {
-                if api
-                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &job.bitrate.into())
-                    .is_err()
-                {
-                    return false;
-                }
-                self.bitrate = job.bitrate;
-            }
-            !job.force
-                || api
-                    .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into())
-                    .is_ok()
+            api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into())
+                .is_ok()
         }
     }
 

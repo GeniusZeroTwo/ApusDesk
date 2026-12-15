@@ -2,8 +2,21 @@
 //! Annex-B hardware video encoding, Retina/HiDPI coordinate mapping matrix, and low-latency
 //! QUIC Datagram frame chunking.
 
+pub mod h264;
+pub use h264::{
+    inspect_sps_vui_reorder_restriction, patch_annex_b_sps_zero_reorder,
+    patch_sps_zero_reorder_latency, rgba_frames_equal_fast,
+};
+pub mod pacing;
+pub use pacing::{
+    FramePacer, LiveStreamActivityGuard, promote_capture_thread_qos, promote_encoder_thread_qos,
+};
 #[cfg(target_os = "macos")]
 pub mod h264_macos;
+#[cfg(target_os = "macos")]
+pub mod mac_sck;
+#[cfg(target_os = "macos")]
+pub use mac_sck::MacNv12Frame;
 #[cfg(any(windows, test))]
 mod h264_windows;
 mod live;
@@ -155,6 +168,10 @@ pub trait ScreenCapturer: Send + Sync + 'static {
     fn supports_wgc(&self) -> bool {
         false
     }
+    #[cfg(target_os = "macos")]
+    fn supports_sck_gpu(&self) -> bool {
+        false
+    }
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>>;
     fn capture_raw(&self, monitor_id: Option<u32>) -> Result<(MonitorInfo, RgbaImage)>;
     /// Open a per-session change-driven source on the capture thread, if supported.
@@ -237,6 +254,10 @@ impl NativeScreenCapturer {
 impl ScreenCapturer for NativeScreenCapturer {
     #[cfg(windows)]
     fn supports_wgc(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    fn supports_sck_gpu(&self) -> bool {
         true
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -750,6 +771,8 @@ pub trait HardwareVideoEncoder: Send + Sync + 'static {
             LiveFrame::Rgba(image) => self.encode_shared_frame(image),
             #[cfg(windows)]
             LiveFrame::Nv12(_) => Err(anyhow!("GPU texture input unsupported")),
+            #[cfg(target_os = "macos")]
+            LiveFrame::MacNv12(_) => Err(anyhow!("GPU IOSurface input unsupported")),
         }
     }
     fn codec(&self) -> LiveMediaCodec;
@@ -1471,7 +1494,7 @@ pub fn encode_rgba_rects_parallel(
             y: tr.y.min(u16::MAX as u32) as u16,
             w: tr.w.min(u16::MAX as u32) as u16,
             h: tr.h.min(u16::MAX as u32) as u16,
-            data,
+            data: data.into(),
         })
     };
     if rects.len() > 1
@@ -1888,5 +1911,110 @@ mod tests {
         assert_eq!(frame.height, 600);
         let svc_nals = parse_h264_annex_b_nal_types(&frame.data);
         assert!(svc_nals.contains(&7) && svc_nals.contains(&8) && svc_nals.contains(&5));
+    }
+
+    #[test]
+    fn frame_cost_resize_jpeg_and_sparse_eq_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let samples: usize = if cfg!(debug_assertions) { 3 } else { 41 };
+        let warmup: usize = if cfg!(debug_assertions) { 1 } else { 4 };
+
+        let report = |label: &str, mut run: Box<dyn FnMut() + '_>| {
+            for _ in 0..warmup {
+                run();
+            }
+            let mut times = vec![0.0f64; samples];
+            for t in &mut times {
+                let start = Instant::now();
+                run();
+                *t = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            times.sort_by(f64::total_cmp);
+            let med = times[samples / 2];
+            let p95 = times[(samples * 95 / 100).min(samples - 1)];
+            println!("{label}: median {med:.3} ms, p95 {p95:.3} ms");
+        };
+
+        for (w, h, dw, dh) in [
+            (2560, 1440, 1920, 1080),
+            (3024, 1964, 1920, 1248),
+            (3840, 2160, 2560, 1440),
+            (3840, 2160, 1920, 1080),
+        ] {
+            let mut src = RgbaImage::new(w, h);
+            for (i, run) in src.as_mut().chunks_mut(32).enumerate() {
+                run.fill((i ^ (i / (w as usize / 8) * 73)) as u8);
+            }
+            report(
+                &format!("{w}x{h} -> {dw}x{dh}"),
+                Box::new(|| {
+                    let dst = fast_bilinear_resize_rgba(black_box(&src), dw, dh);
+                    win_fast_gdi::recycle_rgba_buffer(black_box(dst.into_raw()));
+                }),
+            );
+            if w == 3840 && dw == 1920 {
+                if !cfg!(debug_assertions) {
+                    for bands in [1, 4] {
+                        let rects = balance_motion_rects(
+                            merge_tile_mask_to_rects(ALL_DIRTY_TILES_MASK, w, h),
+                            bands,
+                        );
+                        report(
+                            &format!("4K Q96 JPEG, bands={bands}"),
+                            Box::new(|| {
+                                black_box(
+                                    encode_rgba_rects_parallel(&src, &rects, ImageFormat::Jpeg, 96)
+                                        .unwrap(),
+                                );
+                            }),
+                        );
+                    }
+                }
+
+                let mut prev = src.clone();
+                for y in 680..1480 {
+                    let offset = (y * w as usize + 1280) * 4;
+                    prev.as_mut()[offset..offset + 1280 * 4].fill(0);
+                }
+
+                // Compare legacy 33MB full-slice equality scan vs 8-row sparse strided pre-check
+                report(
+                    "4K motion eq (legacy full 33MB slice ==)",
+                    Box::new(|| {
+                        let eq = black_box(prev.as_raw()) == black_box(src.as_raw());
+                        assert!(!eq);
+                    }),
+                );
+                report(
+                    "4K motion eq (P1-6 8-row sparse precheck)",
+                    Box::new(|| {
+                        let eq = rgba_frames_equal_fast(black_box(&prev), black_box(&src));
+                        assert!(!eq);
+                    }),
+                );
+
+                for trim in [false, true] {
+                    let mut bytes = 0usize;
+                    report(
+                        &format!("4K 1280x800 window, trim={trim}"),
+                        Box::new(|| {
+                            let dirty = detect_dirty_tile_mask(&prev, &src);
+                            let mut rects = merge_tile_mask_to_rects(dirty, w, h);
+                            if trim {
+                                rects = tighten_dirty_rects_mcu_aligned(&prev, &src, &rects);
+                            }
+                            let rects = balance_motion_rects(rects, 4);
+                            let encoded =
+                                encode_rgba_rects_parallel(&src, &rects, ImageFormat::Jpeg, 76)
+                                    .unwrap();
+                            bytes = encoded.iter().map(|r| r.data.len()).sum::<usize>();
+                        }),
+                    );
+                    println!("JPEG bytes: {bytes}");
+                }
+            }
+        }
     }
 }

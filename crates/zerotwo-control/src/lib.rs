@@ -56,6 +56,32 @@ unsafe extern "C" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetClipboardSequenceNumber() -> u32;
+}
+
+/// Lock-free O(1) OS clipboard generation counter (`NSPasteboard::changeCount` on macOS,
+/// `GetClipboardSequenceNumber` on Windows).
+///
+/// Allows 450ms background clipboard polling on both controller and agent to skip mutex acquisition,
+/// thread-pool dispatch, Win32 `OpenClipboard` global lock contention, and pasteboard IPC whenever
+/// the OS clipboard generation counter has not changed.
+pub fn os_clipboard_change_token() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            let count = objc2_app_kit::NSPasteboard::generalPasteboard().changeCount();
+            Some(count as u64)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        (seq != 0).then_some(u64::from(seq))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -317,6 +343,12 @@ pub trait ControlBackend: Send + Sync + 'static {
         let _ = self.move_mouse(logical_x, logical_y);
     }
 
+    /// Non-blocking fire-and-forget mouse/trackpad scroll for 60Hz+ `FastScrollDatagram` streams.
+    /// Accumulates rapid scroll bursts at the latest cursor coordinates without blocking Tokio workers.
+    fn mouse_scroll_fast(&self, logical_x: i32, logical_y: i32, delta_x: i32, delta_y: i32) {
+        let _ = self.mouse_scroll(Some((logical_x, logical_y)), delta_x, delta_y);
+    }
+
     /// Non-blocking query returning the current global OS cursor shape on the controlled host.
     fn query_cursor_shape(&self) -> RemoteCursorShape {
         RemoteCursorShape::Default
@@ -461,10 +493,20 @@ type EnigoJob = Box<dyn FnOnce(&mut EnigoWorkerState) + Send + 'static>;
 ///    prematurely released by `Enigo::drop` (`release_keys_when_dropped: true`) between events.
 /// 2. macOS `CGEventSource` modifier flags and multi-click (`nth_button_press`) state persist across events.
 /// 3. Thread-affine `!Send` OS input handles never cross thread boundaries.
+#[derive(Debug, Clone, Copy)]
+struct CoalescedFastScroll {
+    logical_x: i32,
+    logical_y: i32,
+    delta_x: i32,
+    delta_y: i32,
+}
+
 pub struct NativeControlBackend {
     worker_tx: std::sync::mpsc::Sender<EnigoJob>,
     fast_move_slot: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
+    fast_scroll_slot: Arc<Mutex<Option<Arc<Mutex<CoalescedFastScroll>>>>>,
     clipboard: Mutex<Option<arboard::Clipboard>>,
+    clipboard_cache: Mutex<Option<(u64, String)>>,
 }
 
 impl Default for NativeControlBackend {
@@ -499,7 +541,9 @@ impl NativeControlBackend {
         Self {
             worker_tx: tx,
             fast_move_slot: Arc::new(Mutex::new(None)),
+            fast_scroll_slot: Arc::new(Mutex::new(None)),
             clipboard: Mutex::new(None),
+            clipboard_cache: Mutex::new(None),
         }
     }
 
@@ -508,9 +552,10 @@ impl NativeControlBackend {
         F: FnOnce(&mut EnigoWorkerState) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
-        // Fence any pending coalesced fast-pointer cell so subsequent post-click / post-release
-        // pointer datagrams can never mutate an earlier pre-click move job in place.
+        // Fence any pending coalesced fast-pointer / fast-scroll cells so subsequent events
+        // never mutate or reorder ahead of a synchronous click or key action.
         *self.fast_move_slot.lock() = None;
+        *self.fast_scroll_slot.lock() = None;
         let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
         self.worker_tx
             .send(Box::new(move |state| {
@@ -567,6 +612,7 @@ impl NativeControlBackend {
     fn paste_via_clipboard(&self, text: &str) -> Result<()> {
         // Hold `self.clipboard` lock across the entire temporary set -> paste -> restore cycle so
         // concurrent 450ms bidirectional clipboard sync never observes or overwrites temporary IME paste text.
+        *self.clipboard_cache.lock() = None;
         let mut cb_guard = self.clipboard.lock();
         let previous = Self::run_on_clipboard_slot(&mut cb_guard, |cb| {
             let prev = cb.get_text().ok();
@@ -599,6 +645,7 @@ impl NativeControlBackend {
                 Ok(())
             });
         }
+        *self.clipboard_cache.lock() = None;
         paste_res
     }
 }
@@ -836,7 +883,18 @@ impl ControlBackend for NativeControlBackend {
     }
 
     fn clipboard_get(&self) -> Result<String> {
-        self.with_clipboard(|cb| Ok(cb.get_text().unwrap_or_default()))
+        let pre_tok = os_clipboard_change_token();
+        if let Some(tok) = pre_tok
+            && let Some((cached_tok, cached_text)) = self.clipboard_cache.lock().as_ref()
+            && *cached_tok == tok
+        {
+            return Ok(cached_text.clone());
+        }
+        let text = self.with_clipboard(|cb| Ok(cb.get_text().unwrap_or_default()))?;
+        if let Some(post_tok) = os_clipboard_change_token() {
+            *self.clipboard_cache.lock() = Some((post_tok, text.clone()));
+        }
+        Ok(text)
     }
 
     fn clipboard_files(&self) -> Result<Vec<std::path::PathBuf>> {
@@ -856,10 +914,17 @@ impl ControlBackend for NativeControlBackend {
     }
 
     fn clipboard_set(&self, text: &str) -> Result<()> {
-        self.with_clipboard(|cb| {
+        *self.clipboard_cache.lock() = None;
+        let res = self.with_clipboard(|cb| {
             cb.set_text(text.to_string())
                 .context("failed writing text to OS clipboard")
-        })
+        });
+        if res.is_ok()
+            && let Some(tok) = os_clipboard_change_token()
+        {
+            *self.clipboard_cache.lock() = Some((tok, text.to_string()));
+        }
+        res
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
@@ -1065,6 +1130,50 @@ impl ControlBackend for NativeControlBackend {
             let (lx, ly) = unpack_mouse_coords(cell.load(Ordering::Acquire));
             if let Ok(enigo) = state.ensure_enigo() {
                 let _ = enigo.move_mouse(lx, ly, Coordinate::Abs);
+            }
+        }));
+    }
+
+    fn mouse_scroll_fast(&self, logical_x: i32, logical_y: i32, delta_x: i32, delta_y: i32) {
+        if delta_x == 0 && delta_y == 0 {
+            return;
+        }
+        let cell = {
+            let mut slot = self.fast_scroll_slot.lock();
+            if let Some(existing) = slot.as_ref() {
+                let mut acc = existing.lock();
+                acc.logical_x = logical_x;
+                acc.logical_y = logical_y;
+                acc.delta_x = acc.delta_x.saturating_add(delta_x);
+                acc.delta_y = acc.delta_y.saturating_add(delta_y);
+                return;
+            }
+            let fresh = Arc::new(Mutex::new(CoalescedFastScroll {
+                logical_x,
+                logical_y,
+                delta_x,
+                delta_y,
+            }));
+            *slot = Some(fresh.clone());
+            fresh
+        };
+        let slot_for_worker = self.fast_scroll_slot.clone();
+        let _ = self.worker_tx.send(Box::new(move |state| {
+            {
+                let mut guard = slot_for_worker.lock();
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cell)) {
+                    *guard = None;
+                }
+            }
+            let snap = *cell.lock();
+            if let Ok(enigo) = state.ensure_enigo() {
+                let _ = enigo.move_mouse(snap.logical_x, snap.logical_y, Coordinate::Abs);
+                if snap.delta_y != 0 {
+                    let _ = enigo.scroll(snap.delta_y.saturating_neg(), enigo::Axis::Vertical);
+                }
+                if snap.delta_x != 0 {
+                    let _ = enigo.scroll(snap.delta_x, enigo::Axis::Horizontal);
+                }
             }
         }));
     }

@@ -1,6 +1,10 @@
 //! Media Foundation hardware H.264. The pixel and bitstream paths are also
 //! tested on non-Windows builders without a GPU.
-use super::{MEDIA_POOL, RgbaImage, extract_annex_b_nal_by_type, parse_h264_annex_b_nal_types};
+use super::{
+    MEDIA_POOL, RgbaImage, extract_annex_b_nal_by_type,
+    h264::{patch_annex_b_sps_zero_reorder, patch_sps_zero_reorder_latency},
+    parse_h264_annex_b_nal_types,
+};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -62,7 +66,7 @@ struct Headers {
 impl Headers {
     fn update(&mut self, data: &[u8]) {
         if let Some(sps) = extract_annex_b_nal_by_type(data, 7) {
-            self.sps = Some(sps);
+            self.sps = Some(patch_sps_zero_reorder_latency(&sps).unwrap_or(sps));
         }
         if let Some(pps) = extract_annex_b_nal_by_type(data, 8) {
             self.pps = Some(pps);
@@ -77,20 +81,36 @@ impl Headers {
             "hardware encoder did not emit requested IDR"
         );
         ensure!(idr || types.contains(&1), "no Annex-B coded picture");
+        let patched_inband;
+        let payload: &[u8] = if types.contains(&7) {
+            patched_inband = patch_annex_b_sps_zero_reorder(data);
+            &patched_inband
+        } else {
+            data
+        };
         if types.contains(&7) || types.contains(&8) {
-            self.update(data);
+            self.update(payload);
         }
-        let mut out = Vec::with_capacity(data.len() + 128);
-        if idr && !(types.contains(&7) && types.contains(&8)) {
-            for nal in [&self.sps, &self.pps] {
+        let mut out = Vec::with_capacity(payload.len() + 128);
+        if idr {
+            if !types.contains(&7) {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 out.extend_from_slice(
-                    nal.as_ref()
+                    self.sps
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("missing SPS/PPS"))?,
+                );
+            }
+            if !types.contains(&8) {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(
+                    self.pps
+                        .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("missing SPS/PPS"))?,
                 );
             }
         }
-        out.extend_from_slice(data);
+        out.extend_from_slice(payload);
         Ok((idr, out))
     }
 }
@@ -193,6 +213,94 @@ mod tests {
         assert_eq!(
             headers.packet(&delta, false).unwrap(),
             (false, delta.to_vec())
+        );
+    }
+
+    #[test]
+    fn windows_headers_patch_both_out_of_band_and_inband_mft_sps_zero_reorder() {
+        use crate::h264::{
+            inspect_sps_vui_reorder_restriction, locate_annex_b_start_codes,
+            tests::build_synthetic_sps_nal,
+        };
+
+        // (1) Baseline profile (`profile_idc = 66`), max_num_ref_frames=1, vui_parameters_present_flag=0
+        let raw_unpatched_sps = build_synthetic_sps_nal(66, 1, None);
+        // (2) High profile (`profile_idc = 100`, NVENC/QSV/AMF default), VUI with bad reorder=4, buffering=8
+        let raw_high_bad_sps = build_synthetic_sps_nal(100, 1, Some((4, 8)));
+        assert_eq!(
+            inspect_sps_vui_reorder_restriction(&raw_unpatched_sps),
+            Some((1, None)),
+            "fixture SPS must start without VUI bitstream restriction"
+        );
+        assert_eq!(
+            inspect_sps_vui_reorder_restriction(&raw_high_bad_sps),
+            Some((1, Some((4, 8))))
+        );
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let bare_idr = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0];
+
+        // Case A: Out-of-band MF_MT_MPEG_SEQUENCE_HEADER (`Headers::update`) + bare IDR slice (`nal_type == 5`)
+        let mut oob_seq_hdr = Vec::new();
+        oob_seq_hdr.extend_from_slice(&[0, 0, 0, 1]);
+        oob_seq_hdr.extend_from_slice(&raw_unpatched_sps);
+        oob_seq_hdr.extend_from_slice(&[0, 0, 0, 1]);
+        oob_seq_hdr.extend_from_slice(&pps);
+
+        let mut oob_headers = Headers::default();
+        oob_headers.update(&oob_seq_hdr);
+        let (is_key_a, pkt_a) = oob_headers.packet(&bare_idr, true).unwrap();
+        assert!(is_key_a);
+        assert_eq!(parse_h264_annex_b_nal_types(&pkt_a), vec![7, 8, 5]);
+        let emitted_sps_a = extract_annex_b_nal_by_type(&pkt_a, 7).unwrap();
+        assert_eq!(
+            inspect_sps_vui_reorder_restriction(&emitted_sps_a),
+            Some((1, Some((0, 1)))),
+            "out-of-band cached SPS prepended onto IDR must set max_num_reorder_frames=0, max_dec_frame_buffering=1"
+        );
+
+        // Case B: NVENC / QSV / AMF in-band AUD + Baseline SPS + PPS + High-profile SPS + IDR stream
+        let mut inband_mft_idr = Vec::new();
+        inband_mft_idr.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]); // AUD (9)
+        inband_mft_idr.extend_from_slice(&[0, 0, 0, 1]);
+        inband_mft_idr.extend_from_slice(&raw_unpatched_sps); // In-band SPS #1 (4B start code)
+        inband_mft_idr.extend_from_slice(&[0, 0, 1]);
+        inband_mft_idr.extend_from_slice(&pps); // In-band PPS (3B start code)
+        inband_mft_idr.extend_from_slice(&[0, 0, 1]);
+        inband_mft_idr.extend_from_slice(&raw_high_bad_sps); // In-band SPS #2 (3B start code)
+        inband_mft_idr.extend_from_slice(&bare_idr); // IDR (5)
+
+        let mut inband_headers = Headers::default();
+        let (is_key_b, pkt_b) = inband_headers.packet(&inband_mft_idr, true).unwrap();
+        assert!(is_key_b);
+        assert_eq!(parse_h264_annex_b_nal_types(&pkt_b), vec![9, 7, 8, 7, 5]);
+
+        // Every single in-band SPS NAL in `pkt_b` must be rewritten to zero reorder latency,
+        // and the cached `inband_headers.sps` must also be patched for subsequent recovery IDRs!
+        let starts = locate_annex_b_start_codes(&pkt_b);
+        let mut checked_sps = 0usize;
+        for (idx, &(_, payload_start)) in starts.iter().enumerate() {
+            let payload_end = starts
+                .get(idx + 1)
+                .map(|&(next_sc, _)| next_sc)
+                .unwrap_or(pkt_b.len());
+            let nal = &pkt_b[payload_start..payload_end];
+            if (nal[0] & 0x1F) == 7 {
+                checked_sps += 1;
+                assert_eq!(
+                    inspect_sps_vui_reorder_restriction(nal),
+                    Some((1, Some((0, 1)))),
+                    "in-band MFT SPS #{checked_sps} was not rewritten to zero reorder latency"
+                );
+            }
+        }
+        assert_eq!(checked_sps, 2);
+
+        // Subsequent bare IDR on the same `inband_headers` session also gets the patched cached SPS:
+        let (_, pkt_recovery) = inband_headers.packet(&bare_idr, true).unwrap();
+        let recovery_sps = extract_annex_b_nal_by_type(&pkt_recovery, 7).unwrap();
+        assert_eq!(
+            inspect_sps_vui_reorder_restriction(&recovery_sps),
+            Some((1, Some((0, 1))))
         );
     }
 }

@@ -1,4 +1,5 @@
 //! Built-in device-authenticated WSS and optional self-hosted private WSS.
+#![cfg_attr(test, allow(clippy::items_after_test_module))]
 use super::{BoxFuture, DEFAULT_SIGNAL_ENDPOINT, RendezvousTransport, build_signal_tls};
 use crate::{NodeIdentity, sha256_hex};
 use anyhow::{Context, Result, bail, ensure};

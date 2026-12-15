@@ -187,6 +187,7 @@
     hostDisplayName: "",
     hasRenderedFrame: false,
     lastRenderedFrameId: null,
+    hiddenDroppedFrames: false,
     remoteCursorByte: null,
     showRemoteCursor: readSavedBool("apusdesk.showRemoteCursor", true),
     remotePosition: null,
@@ -266,6 +267,8 @@
               gl_Position = vec4(a_pos, 0.0, 1.0);
             }`;
 
+        // Do NOT set `desynchronized: true` on WebGL2: under Windows DirectComposition it causes
+        // tearing and HUD flicker when composited beneath `.floating-hud`.
         const fsSrc = isWebGl2
           ? `#version 300 es
             precision highp float;
@@ -276,66 +279,63 @@
             uniform vec2 u_inv_src;
             uniform float u_sharpen;
             uniform float u_upscaling;
+            uniform float u_hq_pass;
 
             void main() {
-              if (u_upscaling <= 0.5 && u_sharpen <= 0.001) {
+              // Motion fast-path (or 1:1 / downscaled view without HQ pass): 1-Tap hardware bilinear
+              // sampling with zero extra texture fetches during continuous 60-120fps motion.
+              if (u_hq_pass < 0.5 || u_upscaling <= 0.5) {
                 outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
                 return;
               }
-              // Symmetric +-1 source-texel cardinal neighborhood around v_uv for zero-phase-shift
-              // anti-ringing bounds and AMD FidelityFX CAS contrast-adaptive sharpening
-              vec3 cn = texture(u_tex, v_uv - vec2(0.0, u_inv_src.y)).rgb;
-              vec3 cs = texture(u_tex, v_uv + vec2(0.0, u_inv_src.y)).rgb;
-              vec3 cw = texture(u_tex, v_uv - vec2(u_inv_src.x, 0.0)).rgb;
-              vec3 ce = texture(u_tex, v_uv + vec2(u_inv_src.x, 0.0)).rgb;
 
-              vec3 c;
-              if (u_upscaling > 0.5) {
-                // 5-Tap Hardware Anti-Ringing Bicubic Catmull-Rom reconstruction
-                vec2 pos = v_uv * u_src_size - 0.5;
-                vec2 f = fract(pos);
-                vec2 tc = floor(pos) + 0.5;
-                vec2 f2 = f * f;
-                vec2 f3 = f2 * f;
-                vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
-                vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-                vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
-                vec2 w3 = 0.5 * f3 - 0.5 * f2;
-                vec2 w12 = w1 + w2;
-                vec2 off12 = w2 / w12;
-                vec2 tc0 = (tc - 1.0) * u_inv_src;
-                vec2 tc12 = (tc + off12) * u_inv_src;
-                vec2 tc3 = (tc + 2.0) * u_inv_src;
+              // Stationary HQ settle pass (~120ms after motion stops & upscale ratio > 1.05x):
+              // Exact 9-Tap hardware-bilinear 4x4 Catmull-Rom bicubic reconstruction + anti-ringing
+              // + AMD FidelityFX CAS contrast-adaptive sharpening.
+              vec2 pos = v_uv * u_src_size - 0.5;
+              vec2 f = fract(pos);
+              vec2 tc = floor(pos) + 0.5;
+              vec2 f2 = f * f;
+              vec2 f3 = f2 * f;
+              vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+              vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+              vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+              vec2 w3 = 0.5 * f3 - 0.5 * f2;
+              vec2 w12 = w1 + w2;
+              vec2 off12 = w2 / max(w12, vec2(0.0001));
+              vec2 tc0 = (tc - 1.0) * u_inv_src;
+              vec2 tc12 = (tc + off12) * u_inv_src;
+              vec2 tc3 = (tc + 2.0) * u_inv_src;
 
-                vec3 b_n = texture(u_tex, vec2(tc12.x, tc0.y)).rgb;
-                vec3 b_w = texture(u_tex, vec2(tc0.x, tc12.y)).rgb;
-                vec3 center = texture(u_tex, vec2(tc12.x, tc12.y)).rgb;
-                vec3 b_e = texture(u_tex, vec2(tc3.x, tc12.y)).rgb;
-                vec3 b_s = texture(u_tex, vec2(tc12.x, tc3.y)).rgb;
+              vec3 c00 = texture(u_tex, vec2(tc0.x,  tc0.y)).rgb;
+              vec3 c10 = texture(u_tex, vec2(tc12.x, tc0.y)).rgb;
+              vec3 c20 = texture(u_tex, vec2(tc3.x,  tc0.y)).rgb;
+              vec3 c01 = texture(u_tex, vec2(tc0.x,  tc12.y)).rgb;
+              vec3 c11 = texture(u_tex, vec2(tc12.x, tc12.y)).rgb;
+              vec3 c21 = texture(u_tex, vec2(tc3.x,  tc12.y)).rgb;
+              vec3 c02 = texture(u_tex, vec2(tc0.x,  tc3.y)).rgb;
+              vec3 c12 = texture(u_tex, vec2(tc12.x, tc3.y)).rgb;
+              vec3 c22 = texture(u_tex, vec2(tc3.x,  tc3.y)).rgb;
 
-                float sw0 = w12.x * w0.y;
-                float sw1 = w0.x * w12.y;
-                float sw2 = w12.x * w12.y;
-                float sw3 = w3.x * w12.y;
-                float sw4 = w12.x * w3.y;
-                vec3 bicubic = (b_n * sw0 + b_w * sw1 + center * sw2 + b_e * sw3 + b_s * sw4)
-                             / max(sw0 + sw1 + sw2 + sw3 + sw4, 0.0001);
-                vec3 mn0 = min(center, min(min(cn, cs), min(cw, ce)));
-                vec3 mx0 = max(center, max(max(cn, cs), max(cw, ce)));
-                c = clamp(bicubic, mn0, mx0);
-              } else {
-                c = texture(u_tex, v_uv).rgb;
-              }
+              vec3 row0 = c00 * w0.x + c10 * w12.x + c20 * w3.x;
+              vec3 row1 = c01 * w0.x + c11 * w12.x + c21 * w3.x;
+              vec3 row2 = c02 * w0.x + c12 * w12.x + c22 * w3.x;
+              vec3 bicubic = row0 * w0.y + row1 * w12.y + row2 * w3.y;
+
+              vec3 mn0 = min(c11, min(min(c10, c12), min(c01, c21)));
+              vec3 mx0 = max(c11, max(max(c10, c12), max(c01, c21)));
+              vec3 c = clamp(bicubic, mn0, mx0);
+
               if (u_sharpen <= 0.001) {
                 outColor = vec4(c, 1.0);
                 return;
               }
-              float eff_sharp = u_upscaling > 0.5 ? (u_sharpen * 0.84) : u_sharpen;
-              vec3 mn = min(c, min(min(cn, cs), min(cw, ce)));
-              vec3 mx = max(c, max(max(cn, cs), max(cw, ce)));
+              float eff_sharp = u_sharpen * 0.84;
+              vec3 mn = min(c, mn0);
+              vec3 mx = max(c, mx0);
               vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
               vec3 weight = -sqrt(amp) * (0.125 * eff_sharp);
-              vec3 res = (c + (cn + cs + cw + ce) * weight) / (1.0 + 4.0 * weight);
+              vec3 res = (c + (c10 + c12 + c01 + c21) * weight) / (1.0 + 4.0 * weight);
               outColor = vec4(clamp(res, 0.0, 1.0), 1.0);
             }`
           : `precision ${fragPrec} float;
@@ -369,6 +369,10 @@
         let uInvSrcLoc = null;
         let uSharpenLoc = null;
         let uUpscalingLoc = null;
+        let uHqPassLoc = null;
+        let hqSettleTimer = null;
+        let hqSettleRaf = null;
+        let lastUpscaling = false;
         let texReady = false;
         let srcW = 0;
         let srcH = 0;
@@ -442,12 +446,27 @@
           uInvSrcLoc = gl.getUniformLocation(program, "u_inv_src");
           uSharpenLoc = gl.getUniformLocation(program, "u_sharpen");
           uUpscalingLoc = gl.getUniformLocation(program, "u_upscaling");
+          uHqPassLoc = gl.getUniformLocation(program, "u_hq_pass");
           gl.uniform1f(uSharpenLoc, sharpenOn ? 0.74 : 0.0);
           if (uUpscalingLoc) gl.uniform1f(uUpscalingLoc, 0.0);
+          if (uHqPassLoc) gl.uniform1f(uHqPassLoc, 0.0);
           return true;
         };
 
         if (initGlPipeline()) {
+          const STATIONARY_HQ_DELAY_MS = 120;
+
+          const cancelStationaryHqPass = () => {
+            if (hqSettleTimer !== null) {
+              clearTimeout(hqSettleTimer);
+              hqSettleTimer = null;
+            }
+            if (hqSettleRaf !== null) {
+              cancelAnimationFrame(hqSettleRaf);
+              hqSettleRaf = null;
+            }
+          };
+
           const computeTargetBackbuffer = () => {
             if (srcW <= 0 || srcH <= 0) return { outW: 1280, outH: 800, upscaling: false };
             if (!isWebGl2 || desiredCssW <= 0 || desiredCssH <= 0) {
@@ -466,17 +485,20 @@
                 upscaling: false,
               };
             }
-            if (physW <= srcW * 1.04 && physH <= srcH * 1.04) {
+            // Require > 1.05x magnification before activating upscaled backbuffer & 9-Tap HQ pass.
+            if (physW <= srcW * 1.05 && physH <= srcH * 1.05) {
               return { outW: srcW, outH: srcH, upscaling: false };
             }
             const outW = Math.min(3840, Math.max(srcW, physW));
             const outH = Math.min(2400, Math.max(srcH, physH));
-            return { outW, outH, upscaling: outW > srcW || outH > srcH };
+            const upscaleRatio = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
+            return { outW, outH, upscaling: upscaleRatio > 1.05 };
           };
 
           const syncViewport = () => {
             if (!texReady || gl.isContextLost()) return false;
             const { outW, outH, upscaling } = computeTargetBackbuffer();
+            lastUpscaling = upscaling;
             let changed = false;
             if (canvas.width !== outW || canvas.height !== outH) {
               canvas.width = outW;
@@ -490,10 +512,29 @@
             return changed;
           };
 
-          const drawQuad = () => {
+          const drawQuad = (hqPass = false) => {
             if (!texReady || gl.isContextLost()) return;
             syncViewport();
+            if (uHqPassLoc) {
+              gl.uniform1f(uHqPassLoc, hqPass && lastUpscaling ? 1.0 : 0.0);
+            }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          };
+
+          const armStationaryHqPass = () => {
+            cancelStationaryHqPass();
+            if (!isWebGl2) return;
+            hqSettleTimer = setTimeout(() => {
+              hqSettleTimer = null;
+              if (!texReady || gl.isContextLost() || document.hidden || !state.connected) return;
+              const { upscaling } = computeTargetBackbuffer();
+              if (!upscaling) return;
+              hqSettleRaf = requestAnimationFrame(() => {
+                hqSettleRaf = null;
+                if (!texReady || gl.isContextLost() || document.hidden) return;
+                drawQuad(true);
+              });
+            }, STATIONARY_HQ_DELAY_MS);
           };
 
           const ensureSourceSize = (w, h) => {
@@ -511,6 +552,7 @@
 
           canvas.addEventListener("webglcontextlost", (ev) => {
             ev.preventDefault();
+            cancelStationaryHqPass();
             texReady = false;
           });
           canvas.addEventListener("webglcontextrestored", () => {
@@ -519,36 +561,56 @@
             }
           });
 
+          const uploadRectsOnly = (targetW, targetH, decodedRects) => {
+            const resized = ensureSourceSize(targetW, targetH);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            for (const { r, bmp } of decodedRects) {
+              if (r.x + bmp.width <= targetW && r.y + bmp.height <= targetH) {
+                if (isWebGl2) {
+                  gl.texSubImage2D(
+                    gl.TEXTURE_2D,
+                    0,
+                    r.x,
+                    r.y,
+                    bmp.width,
+                    bmp.height,
+                    gl.RGBA,
+                    gl.UNSIGNED_BYTE,
+                    bmp
+                  );
+                } else {
+                  gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                }
+              }
+            }
+            return resized;
+          };
+
           return {
             sourceWidth: () => srcW,
             sourceHeight: () => srcH,
+            uploadRects(targetW, targetH, decodedRects) {
+              if (gl.isContextLost()) return false;
+              return uploadRectsOnly(targetW, targetH, decodedRects);
+            },
+            flushMotionDraw() {
+              if (gl.isContextLost()) return;
+              drawQuad(false);
+              armStationaryHqPass();
+            },
+            flushStationaryHqDraw() {
+              if (gl.isContextLost()) return;
+              cancelStationaryHqPass();
+              drawQuad(true);
+            },
             presentRects(targetW, targetH, decodedRects) {
               if (gl.isContextLost()) return false;
-              const resized = ensureSourceSize(targetW, targetH);
-              gl.bindTexture(gl.TEXTURE_2D, tex);
-              for (const { r, bmp } of decodedRects) {
-                if (r.x + bmp.width <= targetW && r.y + bmp.height <= targetH) {
-                  if (isWebGl2) {
-                    gl.texSubImage2D(
-                      gl.TEXTURE_2D,
-                      0,
-                      r.x,
-                      r.y,
-                      bmp.width,
-                      bmp.height,
-                      gl.RGBA,
-                      gl.UNSIGNED_BYTE,
-                      bmp
-                    );
-                  } else {
-                    gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x, r.y, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-                  }
-                }
-              }
-              drawQuad();
+              const resized = uploadRectsOnly(targetW, targetH, decodedRects);
+              drawQuad(false);
+              armStationaryHqPass();
               return resized;
             },
-            presentFull(w, h, source) {
+            presentFull(w, h, source, hqNow = false) {
               if (gl.isContextLost()) return false;
               const resized = ensureSourceSize(w, h);
               gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -557,7 +619,13 @@
               } else {
                 gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
               }
-              drawQuad();
+              if (hqNow) {
+                cancelStationaryHqPass();
+                drawQuad(true);
+              } else {
+                drawQuad(false);
+                armStationaryHqPass();
+              }
               return resized;
             },
             resizeViewport(cssW, cssH) {
@@ -565,7 +633,7 @@
               desiredCssH = Math.max(0, Math.round(cssH || 0));
               if (texReady && !gl.isContextLost()) {
                 if (syncViewport()) {
-                  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                  drawQuad(lastUpscaling);
                 }
               }
             },
@@ -574,8 +642,11 @@
               if (!gl.isContextLost() && uSharpenLoc) {
                 gl.useProgram(program);
                 gl.uniform1f(uSharpenLoc, sharpenOn ? 0.74 : 0.0);
-                drawQuad();
+                drawQuad(lastUpscaling);
               }
+            },
+            cancelPendingHq() {
+              cancelStationaryHqPass();
             },
           };
         }
@@ -616,6 +687,12 @@
       },
       resizeViewport(_cssW, _cssH) {},
       setSharpen(_enabled) {},
+      uploadRects(targetW, targetH, decodedRects) {
+        return this.presentRects(targetW, targetH, decodedRects);
+      },
+      flushMotionDraw() {},
+      flushStationaryHqDraw() {},
+      cancelPendingHq() {},
     };
   }
 
@@ -623,6 +700,13 @@
 
   function invalidateCanvasRect() {
     state.canvasRectDirty = true;
+    if (state.remotePosition && state.showRemoteCursor && state.connected) {
+      requestAnimationFrame(() => {
+        if (state.remotePosition && state.showRemoteCursor && state.connected) {
+          renderRemotePointer();
+        }
+      });
+    }
   }
 
   function getCachedCanvasRect() {
@@ -654,6 +738,7 @@
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-nav");
+      if (target === "settings" && windowsAccess && !loginBusy) refreshWindowsAccess();
       document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === btn));
       ["home", "settings", "ai"].forEach((page) => {
         el(`nav-page-${page}`).classList.toggle("hidden", page !== target);
@@ -1300,6 +1385,27 @@
     showSecurityToast(msg, "info");
   }
 
+  let inputWarningTimer;
+  let lastInputError = -Infinity;
+  function updateInputWarning(restricted) {
+    clearTimeout(inputWarningTimer);
+    const visible = restricted && state.connected && el("human-control-toggle").checked;
+    el("input-warning").classList.toggle("hidden", !visible);
+    if (visible) {
+      // The host refreshes this condition on its 200–600 ms heartbeat.
+      inputWarningTimer = setTimeout(() => updateInputWarning(false), 3000);
+    }
+  }
+  listen("zerotwo://input-restriction", ({ payload }) => updateInputWarning(payload === true));
+
+  function inputFailed(error) {
+    const now = performance.now();
+    if (!state.connected || !el("human-control-toggle").checked ||
+        !el("input-warning").classList.contains("hidden") || now - lastInputError < 4000) return;
+    lastInputError = now;
+    showSecurityToast(`键鼠操作失败：${error}`);
+  }
+
   const pointer = el("remote-pointer");
   function renderRemotePointer() {
     const m = state.monitor;
@@ -1314,9 +1420,10 @@
     const overlapsLocal = state.pointerInWindow &&
       Math.hypot(rect.left + x * rect.width - state.pointerClientX,
                  rect.top + y * rect.height - state.pointerClientY) < 5;
+    const px = x * rect.width - 1;
+    const py = y * rect.height - 1;
     pointer.classList.toggle("hidden", overlapsLocal || !(x >= 0 && x < 1 && y >= 0 && y < 1));
-    pointer.style.left = `${x * 100}%`;
-    pointer.style.top = `${y * 100}%`;
+    pointer.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
   }
 
   listen("zerotwo://cursor-position", ({ payload }) => {
@@ -1721,7 +1828,7 @@
       button: "left",
       pressed: true,
       double: false,
-    }).catch(() => {});
+    }).catch(inputFailed);
   }
 
   function clearInputTimers() {
@@ -1752,39 +1859,143 @@
   }
 
   let pendingVideoFrame = null;
-  let videoPaint = null;
-  let lastVideoPaint = -Infinity;
-  let lastBitmapPaint = -Infinity;
-  // Leave a little slack under the 16.67ms frame interval for timer jitter.
-  // Only space bursts; an on-time frame pays no scheduling delay.
-  const MIN_PAINT_GAP_MS = 14;
-  function paintLatestVideo() {
-    videoPaint = null;
-    const frame = pendingVideoFrame;
+  let pendingBitmapBatches = [];
+  let vsyncRafId = null;
+
+  function clearPendingBitmapBatches() {
+    for (const batch of pendingBitmapBatches) {
+      for (const item of batch.decoded) {
+        item?.bmp?.close?.();
+      }
+    }
+    pendingBitmapBatches = [];
+  }
+
+  function hasPendingDecodedFrames() {
+    if (pendingVideoFrame !== null) return true;
+    return pendingBitmapBatches.some(
+      (batch) => Array.isArray(batch?.decoded) && batch.decoded.length > 0
+    );
+  }
+
+  function discardPendingFrames() {
+    if (state.connected && document.hidden && hasPendingDecodedFrames()) {
+      state.hiddenDroppedFrames = true;
+    }
+    pendingVideoFrame?.close();
     pendingVideoFrame = null;
-    if (!frame) return;
-    lastVideoPaint = performance.now();
-    try {
-      const vw = frame.displayWidth;
-      const vh = frame.displayHeight;
-      if (desktopPresenter.presentFull(vw, vh, frame)) {
-        overlayCanvas.width = vw;
-        overlayCanvas.height = vh;
+    clearPendingBitmapBatches();
+  }
+
+  function vsyncPresentTick() {
+    vsyncRafId = null;
+    if (!state.connected || document.hidden) {
+      discardPendingFrames();
+      return;
+    }
+
+    const vFrame = pendingVideoFrame;
+    pendingVideoFrame = null;
+    if (vFrame) {
+      try {
+        const vw = vFrame.displayWidth;
+        const vh = vFrame.displayHeight;
+        if (desktopPresenter.presentFull(vw, vh, vFrame)) {
+          overlayCanvas.width = vw;
+          overlayCanvas.height = vh;
+          applyViewModeLayout(false);
+        }
+        state.framesThisSec++;
+        state.hasRenderedFrame = true;
+      } finally {
+        vFrame.close();
+      }
+    }
+
+    if (pendingBitmapBatches.length > 0) {
+      const batches = pendingBitmapBatches;
+      pendingBitmapBatches = [];
+      let anyUploaded = false;
+      let anyMotionBatch = false;
+      let anyResized = false;
+      let latestW = 0;
+      let latestH = 0;
+      for (const batch of batches) {
+        try {
+          const { width, height, decoded, codecLabel, frameId, stationarySharpen, motionCount } = batch;
+          if (!decoded || decoded.length === 0) continue;
+          if (!stationarySharpen) {
+            anyMotionBatch = true;
+          }
+          const { r, bmp } = decoded[0];
+          const effW = width || bmp.width;
+          const effH = height || bmp.height;
+          latestW = effW;
+          latestH = effH;
+          const full =
+            decoded.length === 1 &&
+            !r.x &&
+            !r.y &&
+            (!r.w || r.w === effW) &&
+            (!r.h || r.h === effH);
+          if (full && batches.length === 1) {
+            if (
+              desktopPresenter.presentFull(
+                bmp.width,
+                bmp.height,
+                bmp,
+                Boolean(stationarySharpen)
+              )
+            ) {
+              anyResized = true;
+            }
+          } else {
+            if (desktopPresenter.uploadRects(effW, effH, decoded)) {
+              anyResized = true;
+            }
+            anyUploaded = true;
+          }
+          state.latestCodecLabel = codecLabel;
+          state.lastRenderedFrameId = frameId;
+          state.hasRenderedFrame = true;
+          if (!stationarySharpen) {
+            state.motionFramesThisSec += motionCount;
+            state.framesThisSec++;
+          }
+        } finally {
+          for (const item of batch.decoded) {
+            item?.bmp?.close?.();
+          }
+        }
+      }
+      if (anyUploaded) {
+        if (anyMotionBatch) {
+          desktopPresenter.flushMotionDraw();
+        } else {
+          desktopPresenter.flushStationaryHqDraw();
+        }
+      }
+      if (anyResized && latestW > 0 && latestH > 0) {
+        overlayCanvas.width = latestW;
+        overlayCanvas.height = latestH;
         applyViewModeLayout(false);
       }
-      state.framesThisSec++;
-      state.hasRenderedFrame = true;
-    } finally {
-      frame.close();
     }
   }
 
+  function scheduleVsyncPresent() {
+    if (vsyncRafId !== null) return;
+    if (!state.connected || document.hidden) return;
+    vsyncRafId = requestAnimationFrame(vsyncPresentTick);
+  }
+
   function closeHardwareDecoder() {
-    if (videoPaint !== null) clearTimeout(videoPaint);
-    videoPaint = null;
-    lastVideoPaint = -Infinity;
-    pendingVideoFrame?.close();
-    pendingVideoFrame = null;
+    if (vsyncRafId !== null) {
+      cancelAnimationFrame(vsyncRafId);
+      vsyncRafId = null;
+    }
+    desktopPresenter.cancelPendingHq();
+    discardPendingFrames();
     if (state.hwDecoder) {
       try {
         if (state.hwDecoder.state !== "closed") {
@@ -1798,10 +2009,10 @@
     state.lastH264FrameId = null;
   }
 
-  function requestPliKeyframe() {
+  function requestPliKeyframe(force = false) {
     if (!state.connected) return;
     const now = performance.now();
-    if (now - state.lastPliSentAt < 120) return;
+    if (!force && now - state.lastPliSentAt < 120) return;
     state.lastPliSentAt = now;
     invoke("request_keyframe").catch(() => {});
   }
@@ -1817,10 +2028,12 @@
     state.hwConsecutiveErrors = 0;
     closeHardwareDecoder();
     state.connected = false;
+    updateInputWarning(false);
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaWakeupPending = false;
     state.hasRenderedFrame = false;
     state.lastRenderedFrameId = null;
+    state.hiddenDroppedFrames = false;
     resetRemoteCursorStyle();
     state.approvalQueue.length = 0;
     renderActiveApprovalBanner();
@@ -1965,11 +2178,14 @@
     resetFileDrag();
     canDragFiles = info.system?.permission === "full_access";
     state.connected = true;
+    lastInputError = -Infinity;
+    updateInputWarning(false);
     state.reconnecting = false;
     state.manualDisconnect = false;
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaWakeupPending = false;
     state.lastRenderedFrameId = null;
+    state.hiddenDroppedFrames = false;
     state.mediaStats = null;
     state.pipeline = null;
     state.decoderFallback = null;
@@ -2070,6 +2286,7 @@
     resetFileDrag();
     state.reconnecting = true;
     state.connected = false;
+    updateInputWarning(false);
 
     clearPendingDoubleDown();
     clearInputTimers();
@@ -2081,6 +2298,7 @@
     closeHardwareDecoder();
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaWakeupPending = false;
+    state.hiddenDroppedFrames = false;
 
     el("status-badge").className = "hud-dot-warn";
     el("hud-mini-dot").className = "hud-dot-warn";
@@ -2649,26 +2867,25 @@
       const decoder = new VideoDecoder({
         output: (videoFrame) => {
           if (decoder !== state.hwDecoder || !state.connected || document.hidden) {
+            if (decoder === state.hwDecoder && state.connected && document.hidden) {
+              state.hiddenDroppedFrames = true;
+            }
             videoFrame.close();
             return;
           }
           state.hwConsecutiveErrors = 0;
-          // Present normally spaced frames immediately. If the decoder releases
-          // a burst, keep its newest frame until the next paint opportunity.
-          // A throttled WebView animation clock can otherwise take 33ms or more.
+          // Replace any unpresented older VideoFrame and align presentation strictly to display VSync
+          // via a single requestAnimationFrame callback (zero 14ms setTimeout artificial beat jitter).
           pendingVideoFrame?.close();
           pendingVideoFrame = videoFrame;
-          const untilPaint = MIN_PAINT_GAP_MS - (performance.now() - lastVideoPaint);
-          if (untilPaint <= 0) {
-            if (videoPaint !== null) clearTimeout(videoPaint);
-            paintLatestVideo();
-          } else if (videoPaint === null) {
-            videoPaint = setTimeout(paintLatestVideo, untilPaint);
-          }
+          scheduleVsyncPresent();
         },
         error: (e) => {
           if (decoder !== state.hwDecoder) return;
           console.warn("WebCodecs VideoDecoder error:", e);
+          if (state.connected && document.hidden) {
+            state.hiddenDroppedFrames = true;
+          }
           state.hwConsecutiveErrors++;
           closeHardwareDecoder();
           if (state.hwConsecutiveErrors >= 3 && el("codec-select").value === "h264_annex_b") {
@@ -2832,6 +3049,9 @@
           state.lastRenderedFrameId = frameId;
         } catch (e) {
           console.warn("EncodedVideoChunk decode exception:", e);
+          if (state.connected && document.hidden) {
+            state.hiddenDroppedFrames = true;
+          }
           closeHardwareDecoder();
           requestPliKeyframe();
         }
@@ -2847,6 +3067,7 @@
           return { r, bmp };
         })
       );
+      let handedToVsync = false;
       try {
         await previous;
         if (!state.connected || state.mediaSessionGen !== sessionGen) return;
@@ -2854,83 +3075,182 @@
         if (failure) throw failure.reason;
         if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) continue;
         if (state.hwDecoder) closeHardwareDecoder();
-        // A slow decode followed by a quick one can complete both in the
-        // same tick. Keep these patches ordered across separate refreshes.
-        const gap = MIN_PAINT_GAP_MS - (performance.now() - lastBitmapPaint);
-        if (gap > 0 && !stationarySharpen && state.hasRenderedFrame && !document.hidden) {
-          await new Promise((resolve) => setTimeout(resolve, gap));
-          if (!state.connected || state.mediaSessionGen !== sessionGen) return;
+        if (document.hidden) {
+          state.hiddenDroppedFrames = true;
+          state.lastRenderedFrameId = frameId;
+          discardPendingFrames();
+          continue;
         }
-        state.latestCodecLabel = codecByte === 1 ? "WebP" : "JPEG";
-        lastBitmapPaint = performance.now();
-        presentBitmap(width, height, decoded.map((result) => result.value));
+        if (keyframe && pendingBitmapBatches.length > 0) {
+          clearPendingBitmapBatches();
+        }
+        pendingBitmapBatches.push({
+          width,
+          height,
+          decoded: decoded.map((result) => result.value),
+          codecLabel: codecByte === 1 ? "WebP" : "JPEG",
+          frameId,
+          stationarySharpen,
+          motionCount,
+        });
         state.lastRenderedFrameId = frameId;
-        state.hasRenderedFrame = true;
-        if (!stationarySharpen) {
-          state.motionFramesThisSec += motionCount;
-          state.framesThisSec++;
-        }
+        handedToVsync = true;
+        scheduleVsyncPresent();
       } finally {
-        for (const result of decoded) result.value?.bmp.close();
+        if (!handedToVsync) {
+          for (const result of decoded) result.value?.bmp.close();
+        }
       }
     }
   }
 
-  function presentBitmap(width, height, decoded) {
-    const { r, bmp } = decoded[0];
-    const effW = width || bmp.width;
-    const effH = height || bmp.height;
-    const full = decoded.length === 1 && !r.x && !r.y &&
-      (!r.w || r.w === effW) && (!r.h || r.h === effH);
-    const resized = full
-      ? desktopPresenter.presentFull(bmp.width, bmp.height, bmp)
-      : desktopPresenter.presentRects(effW, effH, decoded);
-    if (resized) {
-      overlayCanvas.width = effW;
-      overlayCanvas.height = effH;
-      applyViewModeLayout(false);
+  // Dual-concurrent pipelined `pull_media_frames` IPC readers + monotonic `batchSeq` resequencer:
+  // Reader #2 stays parked in Rust while Reader #1 transfers & decodes Frame N, eliminating
+  // single-queue serial IPC empty windows without corrupting order when a small delta response
+  // finishes IPC transfer ahead of an earlier large keyframe response.
+  const MAX_PULL_CONCURRENCY = 2;
+  const BATCH_REORDER_FLUSH_MS = 80;
+  let activePullWorkers = 0;
+  let inFlightDecodeBatches = 0;
+  let activeRender = Promise.resolve();
+  let nextExpectedBatchSeq = 1;
+  const outOfOrderBatches = new Map();
+  let batchReorderFlushTimer = null;
+
+  function nextU16BatchSeq(seq) {
+    return seq >= 65535 ? 1 : seq + 1;
+  }
+
+  function u16BatchSeqDistance(cand, exp) {
+    return cand >= exp ? cand - exp : 65535 - exp + cand;
+  }
+
+  function u16BatchSeqAhead(cand, exp) {
+    if (cand === exp) return false;
+    const diff = u16BatchSeqDistance(cand, exp);
+    return diff > 0 && diff < 32768;
+  }
+
+  function scheduleZtfbDecode(bytes, sessionGen) {
+    if (!bytes || !state.connected || state.mediaSessionGen !== sessionGen) return null;
+    const previous = activeRender;
+    inFlightDecodeBatches++;
+    const currentBatch = consumeZtfbBatch(bytes, sessionGen, previous)
+      .catch((e) => {
+        if (state.mediaSessionGen !== sessionGen) return;
+        console.warn("Media decode failed:", e);
+        if (state.connected && document.hidden) {
+          state.hiddenDroppedFrames = true;
+        }
+        requestPliKeyframe();
+      })
+      .finally(() => {
+        inFlightDecodeBatches = Math.max(0, inFlightDecodeBatches - 1);
+      });
+    activeRender = currentBatch;
+    return previous;
+  }
+
+  function drainReadyOrderedBatches() {
+    let lastPrev = null;
+    while (outOfOrderBatches.has(nextExpectedBatchSeq)) {
+      const nextItem = outOfOrderBatches.get(nextExpectedBatchSeq);
+      outOfOrderBatches.delete(nextExpectedBatchSeq);
+      const prev = scheduleZtfbDecode(nextItem.bytes, nextItem.sessionGen);
+      if (prev) lastPrev = prev;
+      nextExpectedBatchSeq = nextU16BatchSeq(nextExpectedBatchSeq);
+    }
+    if (outOfOrderBatches.size === 0 && batchReorderFlushTimer !== null) {
+      clearTimeout(batchReorderFlushTimer);
+      batchReorderFlushTimer = null;
+    }
+    return lastPrev;
+  }
+
+  function flushStalledOutOfOrderBatches() {
+    batchReorderFlushTimer = null;
+    while (outOfOrderBatches.size > 0) {
+      let earliestSeq = null;
+      let earliestDist = Infinity;
+      for (const seq of outOfOrderBatches.keys()) {
+        const dist = u16BatchSeqDistance(seq, nextExpectedBatchSeq);
+        if (dist < earliestDist) {
+          earliestDist = dist;
+          earliestSeq = seq;
+        }
+      }
+      if (earliestSeq === null) break;
+      nextExpectedBatchSeq = earliestSeq;
+      drainReadyOrderedBatches();
     }
   }
 
-  // One outstanding IPC read, at most two batches decoding. When both are
-  // busy leave the rest in Rust, where newer rectangles can supersede them.
-  let activeRender = Promise.resolve();
-  async function drainMediaFrames() {
-    if (document.hidden || !state.connected) return;
-    if (state.drainingMedia) {
-      state.mediaWakeupPending = true;
-      return;
+  function enqueueOrderedZtfbBatch(bytes, sessionGen) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0, false) !== ZTFB_MAGIC) return null;
+    const entryCount = view.getUint16(8, false);
+    if (entryCount === 0 || bytes.byteLength < 28) {
+      return scheduleZtfbDecode(bytes, sessionGen);
     }
-    state.drainingMedia = true;
+    const batchSeq = view.getUint16(26, false);
+    if (batchSeq === 0) {
+      return scheduleZtfbDecode(bytes, sessionGen);
+    }
+    const validBytes = state.connected && state.mediaSessionGen === sessionGen ? bytes : null;
+    if (batchSeq === nextExpectedBatchSeq) {
+      let lastPrev = scheduleZtfbDecode(validBytes, sessionGen);
+      nextExpectedBatchSeq = nextU16BatchSeq(nextExpectedBatchSeq);
+      const drainedPrev = drainReadyOrderedBatches();
+      if (drainedPrev) lastPrev = drainedPrev;
+      return lastPrev;
+    }
+    if (u16BatchSeqAhead(batchSeq, nextExpectedBatchSeq)) {
+      outOfOrderBatches.set(batchSeq, { bytes: validBytes, sessionGen });
+      if (batchReorderFlushTimer === null) {
+        batchReorderFlushTimer = setTimeout(flushStalledOutOfOrderBatches, BATCH_REORDER_FLUSH_MS);
+      }
+    }
+    return null;
+  }
+
+  async function runMediaPullWorker() {
+    activePullWorkers++;
     try {
-      do {
-        state.mediaWakeupPending = false;
+      while (state.connected && !document.hidden) {
         const sessionGen = state.mediaSessionGen;
         const rawResp = await invoke("pull_media_frames");
-        if (!state.connected || state.mediaSessionGen !== sessionGen) break;
         const bytes = toUint8View(rawResp);
-        if (bytes && bytes.byteLength >= 12) {
-          const previous = activeRender;
-          activeRender = consumeZtfbBatch(bytes, sessionGen, previous).catch((e) => {
-            if (state.mediaSessionGen !== sessionGen) return;
-            console.warn("Media decode failed:", e);
-            requestPliKeyframe();
-          });
-          await previous;
-          if (state.mediaSessionGen !== sessionGen) break;
-          // Park the next read before the next frame arrives. An empty
-          // response means the stream went idle; resume on the next wakeup.
-          state.mediaWakeupPending = true;
+        if (!bytes || bytes.byteLength < 12) {
+          // Idle timeout with zero pending frames -> go dormant until next `zerotwo://media-wakeup`.
+          break;
         }
-      } while (state.mediaWakeupPending && state.connected && !document.hidden);
-    } catch (e) {
-      console.warn("drainMediaFrames error:", e);
-    } finally {
-      state.drainingMedia = false;
-      if (state.mediaWakeupPending && state.connected) {
-        state.mediaWakeupPending = false;
-        drainMediaFrames();
+        const previous = enqueueOrderedZtfbBatch(bytes, sessionGen);
+        if (!state.connected || document.hidden || state.mediaSessionGen !== sessionGen) {
+          break;
+        }
+        // Ensure companion pipelined reader is active during motion bursts.
+        if (activePullWorkers < MAX_PULL_CONCURRENCY) {
+          drainMediaFrames();
+        }
+        // Only apply backpressure when >= 3 batches are concurrently decoding; otherwise
+        // immediately re-park this reader in Rust for zero IPC round-trip gap!
+        if (inFlightDecodeBatches >= 3 && previous) {
+          await previous;
+        }
       }
+    } catch (e) {
+      console.warn("drainMediaFrames worker error:", e);
+    } finally {
+      activePullWorkers = Math.max(0, activePullWorkers - 1);
+      state.drainingMedia = activePullWorkers > 0;
+    }
+  }
+
+  function drainMediaFrames() {
+    if (document.hidden || !state.connected) return;
+    while (activePullWorkers < MAX_PULL_CONCURRENCY) {
+      state.drainingMedia = true;
+      runMediaPullWorker();
     }
   }
 
@@ -2941,6 +3261,7 @@
 
   listen("zerotwo://route-upgraded", (event) => {
     if (!state.connected || !event.payload) return;
+    updateInputWarning(false);
     resetFileDrag();
     state.mediaSessionGen = (state.mediaSessionGen + 1) >>> 0;
     state.mediaStats = null;
@@ -2950,6 +3271,7 @@
     closeHardwareDecoder();
     const { remote_addr, path_label, rtt_ms } = event.payload;
     state.lastRenderedFrameId = null;
+    state.hiddenDroppedFrames = false;
     const hostTitle = state.hostDisplayName || remote_addr;
     const isExtOverlay = String(path_label || "").startsWith("Virtual Overlay");
     const routeTag = isExtOverlay ? "虚拟网" : "直连";
@@ -3253,7 +3575,7 @@
       monitorId: monId !== null ? monId : 0,
       logicalX: lx,
       logicalY: ly,
-    }).catch(() => {});
+    }).catch(inputFailed);
   }
 
   function handlePointerMove(ev) {
@@ -3342,7 +3664,7 @@
       button,
       pressed: true,
       double: false,
-    }).catch(() => {});
+    }).catch(inputFailed);
   });
 
   function handleMouseUp(ev) {
@@ -3364,7 +3686,7 @@
           button: "left",
           pressed: null,
           double: true,
-        }).catch(() => {});
+        }).catch(inputFailed);
       }
       return;
     }
@@ -3380,7 +3702,7 @@
       button,
       pressed: false,
       double: false,
-    }).catch(() => {});
+    }).catch(inputFailed);
   }
 
   desktopCanvas.addEventListener("mouseup", handleMouseUp);
@@ -3414,7 +3736,7 @@
       button: "left",
       pressed: null,
       double: true,
-    }).catch(() => {});
+    }).catch(inputFailed);
   });
 
   const WHEEL_PIXELS_PER_TICK = 40;
@@ -3458,7 +3780,7 @@
       logicalY: ly,
       deltaX: clampedX,
       deltaY: clampedY,
-    }).catch(() => {});
+    }).catch(inputFailed);
   }
 
   desktopCanvas.addEventListener("wheel", (ev) => {
@@ -3584,7 +3906,7 @@
           await pushClipboardBeforeRemotePaste();
         }
         const mods = ev.shiftKey ? ["ctrl", "shift", k] : ["ctrl", k];
-        await invoke("send_remote_hotkey", { keys: mods }).catch(() => {});
+        await invoke("send_remote_hotkey", { keys: mods }).catch(inputFailed);
         if (k === "c" || k === "x") {
           schedulePullClipboardAfterRemoteCopy();
         }
@@ -3594,7 +3916,7 @@
       if (state.pendingMacMeta && !state.pendingMacMeta.flushedAsWin) {
         state.pendingMacMeta.flushedAsWin = true;
         state.heldKeys.add("cmd");
-        await invoke("send_key_event", { key: "cmd", pressed: true }).catch(() => {});
+        await invoke("send_key_event", { key: "cmd", pressed: true }).catch(inputFailed);
       }
     }
 
@@ -3613,7 +3935,7 @@
       state.codeToHeldKey.set(ev.code, k);
     }
     state.heldKeys.add(k);
-    invoke("send_key_event", { key: k, pressed: true }).catch(() => {});
+    invoke("send_key_event", { key: k, pressed: true }).catch(inputFailed);
 
     if (isNativeCopyChord) {
       schedulePullClipboardAfterRemoteCopy();
@@ -3637,17 +3959,17 @@
       state.pendingMacMeta = null;
       if (pm.flushedAsWin) {
         state.heldKeys.delete("cmd");
-        invoke("send_key_event", { key: "cmd", pressed: false }).catch(() => {});
+        invoke("send_key_event", { key: "cmd", pressed: false }).catch(inputFailed);
       } else if (!pm.usedAsCtrl && performance.now() - pm.downAt < 420) {
         // 单独轻按 ⌘ 键 -> 触发远端 Windows 开始菜单
-        invoke("send_key_event", { key: "cmd", pressed: null }).catch(() => {});
+        invoke("send_key_event", { key: "cmd", pressed: null }).catch(inputFailed);
       }
     } else {
       if (!state.heldKeys.has(k)) {
         return;
       }
       state.heldKeys.delete(k);
-      invoke("send_key_event", { key: k, pressed: false }).catch(() => {});
+      invoke("send_key_event", { key: k, pressed: false }).catch(inputFailed);
     }
 
     if (k === "cmd") {
@@ -3655,13 +3977,13 @@
         if (!MODIFIER_KEYS.has(heldKey)) {
           state.codeToHeldKey.delete(code);
           state.heldKeys.delete(heldKey);
-          invoke("send_key_event", { key: heldKey, pressed: false }).catch(() => {});
+          invoke("send_key_event", { key: heldKey, pressed: false }).catch(inputFailed);
         }
       }
       for (const heldKey of Array.from(state.heldKeys)) {
         if (!MODIFIER_KEYS.has(heldKey)) {
           state.heldKeys.delete(heldKey);
-          invoke("send_key_event", { key: heldKey, pressed: false }).catch(() => {});
+          invoke("send_key_event", { key: heldKey, pressed: false }).catch(inputFailed);
         }
       }
     }
@@ -3672,9 +3994,22 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       releaseAllHeldInputs();
+      if (vsyncRafId !== null) {
+        cancelAnimationFrame(vsyncRafId);
+        vsyncRafId = null;
+      }
+      desktopPresenter.cancelPendingHq();
+      discardPendingFrames();
     } else if (state.connected) {
+      const needHiddenRecoveryPli = state.hiddenDroppedFrames || Boolean(state.hwDecoder);
+      state.hiddenDroppedFrames = false;
       scheduleLayoutRefresh();
-      if (state.hwDecoder) requestPliKeyframe();
+      if (pendingVideoFrame || pendingBitmapBatches.length > 0) {
+        scheduleVsyncPresent();
+      }
+      if (needHiddenRecoveryPli) {
+        requestPliKeyframe(true);
+      }
       drainMediaFrames();
     } else {
       refreshHostedAgentInfo();
@@ -3683,6 +4018,7 @@
   el("human-control-toggle").addEventListener("change", (ev) => {
     const on = ev.target.checked;
     el("hud-input-label").textContent = on ? "键鼠控制" : "仅观看";
+    if (!on) updateInputWarning(false);
     if (!on) releaseAllHeldInputs();
     syncStageCursorStyle();
     el("stage-container").focus();
@@ -3717,9 +4053,9 @@
     try {
       localStorage.setItem("apusdesk.hostedAgentEnabled", hostedOn ? "1" : "0");
     } catch (_) {}
-    const autoOn = Boolean(info.autostart_enabled);
-    el("self-autostart-check").checked = autoOn;
-    el("home-autostart-check").checked = autoOn;
+    if (!loginBusy) showLoginState(Boolean(info.autostart_enabled));
+    externalHost = info.mode === "external_daemon";
+    renderWindowsAccess();
     if (info.permission) {
       el("self-perm-select").value = info.permission;
     }
@@ -3949,19 +4285,83 @@
   el("copy-self-ticket-btn").addEventListener("click", copyTicketWithFeedback);
   el("self-ticket-preview")?.addEventListener("click", copyTicketWithFeedback);
 
-  async function handleAutostartToggle(want) {
+  let windowsAccess = null;
+  let externalHost = false;
+  let loginBusy = false;
+  let restarting = false;
+
+  function showLoginState(enabled) {
+    el("self-autostart-check").checked = enabled;
+    el("home-autostart-check").checked = enabled;
+  }
+
+  function renderWindowsAccess() {
+    el("self-autostart-check").disabled = el("home-autostart-check").disabled = restarting || loginBusy;
+    if (!windowsAccess) return;
+    const { elevated, can_elevate, admin_login, installed } = windowsAccess;
+    el("windows-access-row").classList.remove("hidden");
+    el("admin-login-row").classList.remove("hidden");
+    el("windows-access-level").textContent = elevated ? "管理员" : "普通权限";
+    el("windows-access-note").textContent = externalHost
+      ? "被控服务由另一进程提供，请在本机重启该进程。"
+      : elevated ? "ApusDesk 正以管理员身份运行，包括已授权的远程命令和文件操作。"
+      : can_elevate ? "控制管理员窗口需要在本机确认 UAC。重启会断开连接，已授权的远程命令和文件操作也将获得管理员权限。"
+      : "当前账户无法直接提升权限，请使用本机管理员账户。";
+    el("restart-admin-btn").classList.toggle("hidden", elevated || !can_elevate || externalHost);
+    el("restart-admin-btn").disabled = restarting || loginBusy;
+    const login = el("admin-login-check");
+    login.checked = admin_login === true;
+    login.disabled = restarting || loginBusy || !elevated || admin_login == null || (!installed && !admin_login);
+    el("admin-login-note").textContent = admin_login == null
+      ? "无法读取任务计划程序，请检查 Windows 服务和账户权限。"
+      : !elevated ? "请先以管理员身份重启 ApusDesk，再更改此选项。"
+      : !installed && !admin_login ? "请将程序放到 %ProgramFiles%\\ApusDesk\\ApusDesk.exe 后重新打开。"
+      : "仅在当前账户登录后运行，自动开启最小化自启。关闭此项将恢复普通权限自启。";
+  }
+
+  async function refreshWindowsAccess() {
     try {
-      const actual = Boolean(await invoke("set_agent_autostart", { enabled: want }));
-      el("self-autostart-check").checked = actual;
-      el("home-autostart-check").checked = actual;
-      pushAuditLine(actual ? "已开启开机最小化自启（常驻任务栏与托盘）" : "已关闭开机自启");
+      windowsAccess = await invoke("get_windows_host_access");
+      renderWindowsAccess();
     } catch (e) {
-      el("self-autostart-check").checked = !want;
-      el("home-autostart-check").checked = !want;
-      showError(`开机自启设置失败: ${e}`);
+      showSecurityToast(`无法读取 Windows 运行权限：${e}`);
     }
   }
 
+  el("restart-admin-btn").addEventListener("click", async () => {
+    if (restarting || loginBusy) return;
+    restarting = true;
+    renderWindowsAccess();
+    try {
+      await invoke("restart_as_admin");
+    } catch (e) {
+      restarting = false;
+      renderWindowsAccess();
+      showSecurityToast(String(e));
+    }
+  });
+
+  async function handleAutostartToggle(want, admin = false) {
+    if (loginBusy || restarting) return;
+    loginBusy = true;
+    renderWindowsAccess();
+    try {
+      const actual = Boolean(await invoke("set_agent_autostart", { enabled: want, admin }));
+      showLoginState(actual);
+      const msg = !actual ? "已关闭开机自启" : admin ? "已开启管理员登录自启" : "已开启普通登录自启";
+      pushAuditLine(msg);
+      showNoticeToast(msg);
+    } catch (e) {
+      showSecurityToast(`开机自启设置失败：${e}`);
+    } finally {
+      if (windowsAccess) await refreshWindowsAccess();
+      loginBusy = false;
+      renderWindowsAccess();
+      refreshHostedAgentInfo();
+    }
+  }
+
+  el("admin-login-check").addEventListener("change", (ev) => handleAutostartToggle(true, ev.target.checked));
   el("self-autostart-check").addEventListener("change", (ev) => handleAutostartToggle(ev.target.checked));
   el("home-autostart-check").addEventListener("change", (ev) => handleAutostartToggle(ev.target.checked));
 
@@ -4188,6 +4588,7 @@
   });
 
   loadVirtualMeshSettings();
+  refreshWindowsAccess();
   refreshConnectionHistory();
   refreshHostedAgentInfo().then(() => scanLanPeers());
   setInterval(() => {

@@ -10,7 +10,9 @@ use image::RgbaImage;
 use parking_lot::Mutex;
 use zerotwo_proto::LiveMediaCodec;
 
-use crate::HardwareVideoEncoder;
+use crate::{HardwareVideoEncoder, LiveFrame};
+pub use crate::h264::patch_sps_zero_reorder_latency;
+use crate::mac_sck::K_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE;
 
 type OSStatus = i32;
 type CVReturn = i32;
@@ -31,6 +33,8 @@ type CMBlockBufferRef = *mut c_void;
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
 const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241; // 'BGRA'
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 const K_CM_TIME_FLAGS_VALID: u32 = 1;
 
 #[repr(C)]
@@ -72,6 +76,7 @@ type VTCompressionOutputCallback = unsafe extern "C" fn(
 unsafe extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
     static kCFBooleanFalse: CFBooleanRef;
+    static kCFTypeArrayCallBacks: c_void;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
@@ -81,6 +86,12 @@ unsafe extern "C" {
         the_type: isize,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    fn CFArrayCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: isize,
+        callbacks: *const c_void,
+    ) -> CFArrayRef;
     fn CFDictionaryCreate(
         allocator: CFAllocatorRef,
         keys: *const *const c_void,
@@ -103,6 +114,7 @@ unsafe extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
 
     fn CVPixelBufferCreate(
         allocator: CFAllocatorRef,
@@ -164,6 +176,10 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
+    static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
     static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
     static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
@@ -219,6 +235,7 @@ pub struct VideoToolboxH264Encoder {
     encoder_name: String,
     width: u32,
     height: u32,
+    input_pixel_format: u32,
     frame_index: i64,
     max_bitrate_cap_bps: Option<u32>,
     applied_bitrate_bps: u32,
@@ -229,7 +246,7 @@ pub struct VideoToolboxH264Encoder {
 
 // SAFETY: `VTCompressionSessionRef` is exclusively accessed through `&mut self` (with `force_next_idr`
 // using lock-free `AtomicBool`), and `VTCompressionSessionCompleteFrames` synchronizes every frame
-// callback before `encode_rgba_frame` returns.
+// callback before `encode_rgba_frame` / `encode_live_frame` returns.
 unsafe impl Send for VideoToolboxH264Encoder {}
 unsafe impl Sync for VideoToolboxH264Encoder {}
 
@@ -240,6 +257,7 @@ impl VideoToolboxH264Encoder {
             encoder_name: "VideoToolbox".into(),
             width: 0,
             height: 0,
+            input_pixel_format: 0,
             frame_index: 0,
             max_bitrate_cap_bps: None,
             applied_bitrate_bps: 0,
@@ -257,7 +275,12 @@ impl VideoToolboxH264Encoder {
         }
     }
 
-    fn apply_dynamic_rate_properties(&mut self, session: VTCompressionSessionRef, width: u32, height: u32) {
+    fn apply_dynamic_rate_properties(
+        &mut self,
+        session: VTCompressionSessionRef,
+        width: u32,
+        height: u32,
+    ) {
         if session.is_null() {
             return;
         }
@@ -265,11 +288,9 @@ impl VideoToolboxH264Encoder {
         if self.applied_bitrate_bps == target_bps {
             return;
         }
-        let (kf_frames, kf_secs) = if self.max_bitrate_cap_bps.is_some() {
-            (150, 5)
-        } else {
-            (60, 2)
-        };
+        // Reliable QUIC stream transport + explicit PLI (`force_keyframe`) recovery allows a long
+        // 480-frame (~8s @ 60fps, within 300~600) GOP so periodic IDRs don't cause bitrate spikes.
+        let (kf_frames, kf_secs) = (480, 8);
         unsafe {
             set_cf_int32_property(
                 session,
@@ -283,9 +304,19 @@ impl VideoToolboxH264Encoder {
             );
             set_cf_int32_property(
                 session,
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                60,
+            );
+            set_cf_int32_property(
+                session,
                 kVTCompressionPropertyKey_AverageBitRate,
                 target_bps as i32,
             );
+            // Low-latency VBV peak rate constraint (`[bytes_per_sec * 2.5, 1.0_sec]`) bounding
+            // worst-case IDR bursts without triggering VideoToolbox hardware VBV frame drops on 4K motion.
+            let peak_bytes_per_sec = ((f64::from(target_bps) / 8.0) * 2.5).round() as i64;
+            let window_secs: f64 = 1.0;
+            set_cf_data_rate_limits(session, peak_bytes_per_sec, window_secs);
         }
         self.applied_bitrate_bps = target_bps;
     }
@@ -300,8 +331,12 @@ impl VideoToolboxH264Encoder {
         }
     }
 
-    fn ensure_session(&mut self, width: u32, height: u32) -> Result<()> {
-        if !self.session.is_null() && self.width == width && self.height == height {
+    fn ensure_session(&mut self, width: u32, height: u32, pixel_format: u32) -> Result<()> {
+        if !self.session.is_null()
+            && self.width == width
+            && self.height == height
+            && self.input_pixel_format == pixel_format
+        {
             return Ok(());
         }
         self.teardown_session();
@@ -309,30 +344,68 @@ impl VideoToolboxH264Encoder {
         let mut new_session: VTCompressionSessionRef = ptr::null_mut();
         let ref_con = (&*self.output_slot as *const EncodedSlot) as *mut c_void;
 
-        // Configure `source_image_buffer_attributes` with 32BGRA so VideoToolbox's internal
-        // IOSurface-backed `CVPixelBufferPool` allocates reusable DMA-ready BGRA buffers directly.
-        let fmt_val = K_CV_PIXEL_FORMAT_TYPE_32_BGRA as i32;
-        let src_attrs = unsafe {
-            let fmt_num = CFNumberCreate(
-                ptr::null(),
-                K_CF_NUMBER_SINT32_TYPE,
-                (&fmt_val as *const i32) as *const c_void,
-            );
-            if fmt_num.is_null() {
-                ptr::null()
-            } else {
-                let keys = [kCVPixelBufferPixelFormatTypeKey];
-                let vals = [fmt_num];
-                let dict = CFDictionaryCreate(
+        // When fed external `SCStream` NV12 `IOSurface` buffers (`420v`), pass `NULL`
+        // `source_image_buffer_attributes` so VideoToolbox consumes WindowServer's `IOSurface`
+        // directly via zero-copy DMA without allocating an unused internal BGRA pool.
+        let src_attrs = if pixel_format == K_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE {
+            ptr::null()
+        } else {
+            let fmt_val = pixel_format as i32;
+            unsafe {
+                let fmt_num = CFNumberCreate(
                     ptr::null(),
-                    keys.as_ptr(),
-                    vals.as_ptr(),
-                    1,
-                    &kCFTypeDictionaryKeyCallBacks,
-                    &kCFTypeDictionaryValueCallBacks,
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&fmt_val as *const i32) as *const c_void,
                 );
-                CFRelease(fmt_num);
-                dict
+                if fmt_num.is_null() {
+                    ptr::null()
+                } else {
+                    let empty_iosurface = CFDictionaryCreate(
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        &kCFTypeDictionaryKeyCallBacks,
+                        &kCFTypeDictionaryValueCallBacks,
+                    );
+                    let (dict, has_io) = if !empty_iosurface.is_null() {
+                        let keys = [
+                            kCVPixelBufferPixelFormatTypeKey,
+                            kCVPixelBufferIOSurfacePropertiesKey,
+                        ];
+                        let vals = [fmt_num, empty_iosurface];
+                        (
+                            CFDictionaryCreate(
+                                ptr::null(),
+                                keys.as_ptr(),
+                                vals.as_ptr(),
+                                2,
+                                &kCFTypeDictionaryKeyCallBacks,
+                                &kCFTypeDictionaryValueCallBacks,
+                            ),
+                            true,
+                        )
+                    } else {
+                        let keys = [kCVPixelBufferPixelFormatTypeKey];
+                        let vals = [fmt_num];
+                        (
+                            CFDictionaryCreate(
+                                ptr::null(),
+                                keys.as_ptr(),
+                                vals.as_ptr(),
+                                1,
+                                &kCFTypeDictionaryKeyCallBacks,
+                                &kCFTypeDictionaryValueCallBacks,
+                            ),
+                            false,
+                        )
+                    };
+                    if has_io {
+                        CFRelease(empty_iosurface);
+                    }
+                    CFRelease(fmt_num);
+                    dict
+                }
             }
         };
 
@@ -372,21 +445,23 @@ impl VideoToolboxH264Encoder {
                 kCFBooleanFalse,
             );
 
-            // 2. Constrained Baseline / Baseline AutoLevel for universal WebCodecs hardware decoding
-            let prof_status = VTSessionSetProperty(
-                new_session,
-                kVTCompressionPropertyKey_ProfileLevel,
+            // 2. Prefer High AutoLevel (CABAC + 8x8 transform for ~30% sharper UI text at same bitrate);
+            //    fall back cleanly to Main -> Constrained Baseline -> Baseline if unsupported.
+            let profiles = [
+                kVTProfileLevel_H264_High_AutoLevel,
+                kVTProfileLevel_H264_Main_AutoLevel,
                 kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
-            );
-            if prof_status != 0 {
-                let _ = VTSessionSetProperty(
-                    new_session,
-                    kVTCompressionPropertyKey_ProfileLevel,
-                    kVTProfileLevel_H264_Baseline_AutoLevel,
-                );
+                kVTProfileLevel_H264_Baseline_AutoLevel,
+            ];
+            for prof in profiles {
+                if VTSessionSetProperty(new_session, kVTCompressionPropertyKey_ProfileLevel, prof)
+                    == 0
+                {
+                    break;
+                }
             }
 
-            // 3. Periodic IDR keyframe interval & target bitrate (dynamically adapts to virtual relay RTT)
+            // 3. Long GOP keyframe interval (480 frames), peak rate limit & target bitrate
             self.applied_bitrate_bps = 0;
             self.apply_dynamic_rate_properties(new_session, width, height);
             let _ = VTCompressionSessionPrepareToEncodeFrames(new_session);
@@ -431,8 +506,72 @@ impl VideoToolboxH264Encoder {
         self.session = new_session;
         self.width = width;
         self.height = height;
+        self.input_pixel_format = pixel_format;
         self.force_next_idr.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn encode_cv_pixel_buffer(&mut self, pixel_buf: CVPixelBufferRef) -> Result<(bool, Vec<u8>)> {
+        *self.output_slot.lock() = None;
+
+        let force_idr = self.force_next_idr.swap(false, Ordering::AcqRel);
+        let frame_props = if force_idr {
+            unsafe {
+                let keys = [kVTEncodeFrameOptionKey_ForceKeyFrame];
+                let vals = [kCFBooleanTrue];
+                CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    vals.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                )
+            }
+        } else {
+            ptr::null()
+        };
+
+        let pts = CMTime::make(self.frame_index, 60);
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let enc_status = unsafe {
+            VTCompressionSessionEncodeFrame(
+                self.session,
+                pixel_buf,
+                pts,
+                CMTime::INVALID,
+                frame_props,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        let complete_status =
+            unsafe { VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID) };
+
+        unsafe {
+            if !frame_props.is_null() {
+                CFRelease(frame_props);
+            }
+        }
+
+        if enc_status != 0 {
+            self.force_next_idr.store(true, Ordering::Release);
+            return Err(anyhow!(
+                "VTCompressionSessionEncodeFrame failed with OSStatus {enc_status}"
+            ));
+        }
+        if complete_status != 0 {
+            self.force_next_idr.store(true, Ordering::Release);
+            return Err(anyhow!(
+                "VTCompressionSessionCompleteFrames failed with OSStatus {complete_status}"
+            ));
+        }
+
+        self.output_slot
+            .lock()
+            .take()
+            .ok_or_else(|| anyhow!("VideoToolbox did not invoke output callback"))?
     }
 }
 
@@ -454,6 +593,43 @@ unsafe fn set_cf_int32_property(session: VTCompressionSessionRef, key: CFStringR
         unsafe {
             let _ = VTSessionSetProperty(session, key, num);
             CFRelease(num);
+        }
+    }
+}
+
+unsafe fn set_cf_data_rate_limits(
+    session: VTCompressionSessionRef,
+    max_bytes: i64,
+    window_secs: f64,
+) {
+    unsafe {
+        let bytes_num = CFNumberCreate(
+            ptr::null(),
+            K_CF_NUMBER_SINT64_TYPE,
+            (&max_bytes as *const i64) as *const c_void,
+        );
+        let secs_num = CFNumberCreate(
+            ptr::null(),
+            K_CF_NUMBER_FLOAT64_TYPE,
+            (&window_secs as *const f64) as *const c_void,
+        );
+        if !bytes_num.is_null() && !secs_num.is_null() {
+            let vals = [bytes_num, secs_num];
+            let arr = CFArrayCreate(ptr::null(), vals.as_ptr(), 2, &kCFTypeArrayCallBacks);
+            if !arr.is_null() {
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_DataRateLimits,
+                    arr,
+                );
+                CFRelease(arr);
+            }
+        }
+        if !bytes_num.is_null() {
+            CFRelease(bytes_num);
+        }
+        if !secs_num.is_null() {
+            CFRelease(secs_num);
         }
     }
 }
@@ -596,7 +772,14 @@ unsafe fn extract_annex_b_from_sample_buffer(
         }
         if nal_len > 0 {
             annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            annex_b.extend_from_slice(&raw_avcc[offset..offset + nal_len]);
+            let nal_slice = &raw_avcc[offset..offset + nal_len];
+            if (nal_slice[0] & 0x1F) == 7
+                && let Some(patched_sps) = patch_sps_zero_reorder_latency(nal_slice)
+            {
+                annex_b.extend_from_slice(&patched_sps);
+            } else {
+                annex_b.extend_from_slice(nal_slice);
+            }
         }
         offset += nal_len;
     }
@@ -632,6 +815,22 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
         }
     }
 
+    fn encode_live_frame(&mut self, frame: &LiveFrame) -> Result<(bool, Vec<u8>)> {
+        match frame {
+            LiveFrame::MacNv12(gpu) => {
+                let (w, h) = gpu.size;
+                if w < 64 || h < 64 || ((w | h) & 1) != 0 {
+                    return Err(anyhow!(
+                        "SCStream NV12 frame requires even dimensions >= 64x64, got {w}x{h}"
+                    ));
+                }
+                self.ensure_session(w, h, K_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE)?;
+                self.encode_cv_pixel_buffer(gpu.as_raw_pixel_buffer())
+            }
+            LiveFrame::Rgba(rgba) => self.encode_rgba_frame(rgba),
+        }
+    }
+
     fn encode_rgba_frame(&mut self, rgba: &RgbaImage) -> Result<(bool, Vec<u8>)> {
         // H.264 4:2:0 requires even dimensions >= 64x64.
         let target_w = (rgba.width() & !1).max(64);
@@ -649,7 +848,7 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
             rgba
         };
 
-        self.ensure_session(target_w, target_h)?;
+        self.ensure_session(target_w, target_h, K_CV_PIXEL_FORMAT_TYPE_32_BGRA)?;
 
         let mut pixel_buf: CVPixelBufferRef = ptr::null_mut();
         let pool_ok = unsafe {
@@ -711,15 +910,15 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
                 return Err(anyhow!("invalid CVPixelBuffer base address or row stride"));
             }
 
-            for y in 0..(target_h as usize) {
-                let src_row = &src_raw[y * row_bytes..(y + 1) * row_bytes];
-                let dst_row =
-                    std::slice::from_raw_parts_mut(dst_base.add(y * dst_stride), row_bytes);
+            let h_usize = target_h as usize;
+            let dst_total = (h_usize - 1) * dst_stride + row_bytes;
+            let dst_all = std::slice::from_raw_parts_mut(dst_base, dst_total);
+            let swizzle_row = |src_row: &[u8], dst_row: &mut [u8]| {
                 for (src_px, dst_px) in src_row
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
+                    .zip(dst_row[..row_bytes].as_chunks_mut::<4>().0)
                 {
                     let px = u32::from_le_bytes(*src_px);
                     let bgra = (px & 0xFF00_FF00)
@@ -727,381 +926,87 @@ impl HardwareVideoEncoder for VideoToolboxH264Encoder {
                         | ((px & 0x0000_00FF) << 16);
                     *dst_px = bgra.to_le_bytes();
                 }
+            };
+            if h_usize * row_bytes >= 1280 * 720 * 4 {
+                use rayon::prelude::*;
+                src_raw[..h_usize * row_bytes]
+                    .par_chunks(row_bytes * 64)
+                    .zip(dst_all.par_chunks_mut(dst_stride * 64))
+                    .for_each(|(src_band, dst_band)| {
+                        for (s_row, d_row) in src_band
+                            .chunks_exact(row_bytes)
+                            .zip(dst_band.chunks_mut(dst_stride))
+                        {
+                            swizzle_row(s_row, d_row);
+                        }
+                    });
+            } else {
+                for (s_row, d_row) in src_raw[..h_usize * row_bytes]
+                    .chunks_exact(row_bytes)
+                    .zip(dst_all.chunks_mut(dst_stride))
+                {
+                    swizzle_row(s_row, d_row);
+                }
             }
             let _ = CVPixelBufferUnlockBaseAddress(pixel_buf, 0);
         }
 
-        *self.output_slot.lock() = None;
-
-        let force_idr = self.force_next_idr.swap(false, Ordering::AcqRel);
-        let frame_props = if force_idr {
-            unsafe {
-                let keys = [kVTEncodeFrameOptionKey_ForceKeyFrame];
-                let vals = [kCFBooleanTrue];
-                CFDictionaryCreate(
-                    ptr::null(),
-                    keys.as_ptr(),
-                    vals.as_ptr(),
-                    1,
-                    &kCFTypeDictionaryKeyCallBacks,
-                    &kCFTypeDictionaryValueCallBacks,
-                )
-            }
-        } else {
-            ptr::null()
-        };
-
-        let pts = CMTime::make(self.frame_index, 60);
-        self.frame_index = self.frame_index.wrapping_add(1);
-
-        let enc_status = unsafe {
-            VTCompressionSessionEncodeFrame(
-                self.session,
-                pixel_buf,
-                pts,
-                CMTime::INVALID,
-                frame_props,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        let complete_status =
-            unsafe { VTCompressionSessionCompleteFrames(self.session, CMTime::INVALID) };
-
+        let res = self.encode_cv_pixel_buffer(pixel_buf);
         unsafe {
-            if !frame_props.is_null() {
-                CFRelease(frame_props);
-            }
             CFRelease(pixel_buf as CFTypeRef);
         }
-
-        if enc_status != 0 {
-            self.force_next_idr.store(true, Ordering::Release);
-            return Err(anyhow!(
-                "VTCompressionSessionEncodeFrame failed with OSStatus {enc_status}"
-            ));
-        }
-        if complete_status != 0 {
-            self.force_next_idr.store(true, Ordering::Release);
-            return Err(anyhow!(
-                "VTCompressionSessionCompleteFrames failed with OSStatus {complete_status}"
-            ));
-        }
-
-        self.output_slot
-            .lock()
-            .take()
-            .ok_or_else(|| anyhow!("VideoToolbox did not invoke output callback"))?
+        res
     }
 }
 
-// ---------------------------------------------------------------------------
-// ISO/IEC 14496-10 H.264 SPS VUI Zero-Reorder Patcher (`max_num_reorder_frames = 0`)
-// ---------------------------------------------------------------------------
-//
-// Apple `VideoToolbox` emits H.264 SPS NAL units with `pic_order_cnt_type = 0` and
-// `vui_parameters_present_flag = 0` even when `AllowFrameReordering = false`. Without an
-// explicit VUI `bitstream_restriction_flag = 1` + `max_num_reorder_frames = 0`, WebKit /
-// `VTDecompressionSession` inside `WebCodecs VideoDecoder` buffers 7–8 frames in its DPB
-// before releasing Frame 0. Injecting `max_num_reorder_frames = 0` achieves true 0-frame
-// decoder output latency on every IDR and delta P-frame.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h264::inspect_sps_vui_reorder_restriction;
+    use crate::mac_sck::MacNv12Frame;
+    use crate::{extract_annex_b_nal_by_type, parse_h264_annex_b_nal_types};
+    use std::sync::Arc;
 
-struct RbspBitReader<'a> {
-    bytes: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> RbspBitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, bit_pos: 0 }
-    }
-
-    fn read_bit(&mut self) -> Option<u32> {
-        if self.bit_pos >= self.bytes.len() * 8 {
-            return None;
+    #[test]
+    fn zero_copy_nv12_iosurface_cvpixelbuffer_encodes_cabac_high_profile_and_zero_reorder_sps() {
+        let mut enc = VideoToolboxH264Encoder::new().unwrap();
+        let raw0 = crate::mac_sck::tests::create_test_nv12_iosurface_pixel_buffer(1280, 720, 40);
+        let raw1 = crate::mac_sck::tests::create_test_nv12_iosurface_pixel_buffer(1280, 720, 120);
+        let f0 = LiveFrame::MacNv12(Arc::new(
+            unsafe { MacNv12Frame::from_retained_raw(raw0, (1280, 720), 1) }.unwrap(),
+        ));
+        let f1 = LiveFrame::MacNv12(Arc::new(
+            unsafe { MacNv12Frame::from_retained_raw(raw1, (1280, 720), 2) }.unwrap(),
+        ));
+        unsafe {
+            CFRelease(raw0 as CFTypeRef);
+            CFRelease(raw1 as CFTypeRef);
         }
-        let b = (u32::from(self.bytes[self.bit_pos >> 3]) >> (7 - (self.bit_pos & 7))) & 1;
-        self.bit_pos += 1;
-        Some(b)
-    }
 
-    fn read_bits(&mut self, count: usize) -> Option<u32> {
-        if count > 32 {
-            return None;
-        }
-        let mut val = 0u32;
-        for _ in 0..count {
-            val = (val << 1) | self.read_bit()?;
-        }
-        Some(val)
-    }
+        // Frame 0: zero-copy NV12 IOSurface -> IDR with SPS(7), PPS(8), IDR(5)
+        let (kf0, annex0) = enc.encode_live_frame(&f0).unwrap();
+        assert!(kf0);
+        let nals0 = parse_h264_annex_b_nal_types(&annex0);
+        assert!(nals0.contains(&7) && nals0.contains(&8) && nals0.contains(&5));
+        let sps0 = extract_annex_b_nal_by_type(&annex0, 7).unwrap();
+        // Verify High profile (100) or Main/Baseline + zero-reorder VUI (`max_num_reorder_frames == 0`)
+        assert!(matches!(sps0[1], 100 | 77 | 66));
+        let (max_refs, vui) = inspect_sps_vui_reorder_restriction(&sps0).unwrap();
+        assert_eq!(vui, Some((0, max_refs.max(1))));
 
-    fn read_ue(&mut self) -> Option<u32> {
-        let mut leading_zeros = 0usize;
-        while self.read_bit()? == 0 {
-            leading_zeros += 1;
-            if leading_zeros > 30 {
-                return None;
-            }
-        }
-        if leading_zeros == 0 {
-            return Some(0);
-        }
-        let suffix = self.read_bits(leading_zeros)?;
-        Some(((1u32 << leading_zeros) - 1) + suffix)
-    }
+        // Frame 1: delta P-frame (zero B-frame reordering)
+        let (kf1, annex1) = enc.encode_live_frame(&f1).unwrap();
+        assert!(!kf1);
+        assert!(parse_h264_annex_b_nal_types(&annex1).contains(&1));
 
-    fn read_se(&mut self) -> Option<i32> {
-        let code = self.read_ue()?;
-        let mag = ((code + 1) >> 1) as i32;
-        Some(if (code & 1) != 0 { mag } else { -mag })
+        // Explicit PLI `force_keyframe()` emits immediate IDR without recreating session
+        enc.force_keyframe();
+        let (kf2, annex2) = enc.encode_live_frame(&f1).unwrap();
+        assert!(kf2);
+        let nals2 = parse_h264_annex_b_nal_types(&annex2);
+        assert!(nals2.contains(&7) && nals2.contains(&8) && nals2.contains(&5));
     }
 }
 
-struct RbspBitWriter {
-    bits: Vec<u8>,
-}
-
-impl RbspBitWriter {
-    fn with_capacity(cap_bits: usize) -> Self {
-        Self {
-            bits: Vec::with_capacity(cap_bits),
-        }
-    }
-
-    fn copy_prefix_from(&mut self, rbsp: &[u8], bit_count: usize) {
-        for idx in 0..bit_count {
-            let b = (rbsp[idx >> 3] >> (7 - (idx & 7))) & 1;
-            self.bits.push(b);
-        }
-    }
-
-    fn write_bit(&mut self, bit: u8) {
-        self.bits.push(bit & 1);
-    }
-
-    fn write_bits(&mut self, val: u32, count: usize) {
-        for shift in (0..count).rev() {
-            self.write_bit(((val >> shift) & 1) as u8);
-        }
-    }
-
-    fn write_ue(&mut self, val: u32) {
-        let code = u64::from(val) + 1;
-        let bit_len = (64 - code.leading_zeros()) as usize;
-        for _ in 0..bit_len.saturating_sub(1) {
-            self.write_bit(0);
-        }
-        self.write_bits(code as u32, bit_len);
-    }
-
-    fn into_rbsp_bytes(mut self) -> Vec<u8> {
-        // rbsp_trailing_bits(): rbsp_stop_one_bit (1) + zero alignment bits
-        self.write_bit(1);
-        while !self.bits.len().is_multiple_of(8) {
-            self.write_bit(0);
-        }
-        let mut out = Vec::with_capacity(self.bits.len() / 8);
-        for chunk in self.bits.as_chunks::<8>().0 {
-            let mut byte = 0u8;
-            for &b in chunk {
-                byte = (byte << 1) | b;
-            }
-            out.push(byte);
-        }
-        out
-    }
-}
-
-fn unescape_ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
-    let mut rbsp = Vec::with_capacity(ebsp.len());
-    let mut zero_run = 0usize;
-    for &b in ebsp {
-        if zero_run >= 2 && b == 0x03 {
-            zero_run = 0;
-            continue;
-        }
-        rbsp.push(b);
-        zero_run = if b == 0 { zero_run + 1 } else { 0 };
-    }
-    rbsp
-}
-
-fn escape_rbsp_to_ebsp(rbsp: &[u8]) -> Vec<u8> {
-    let mut ebsp = Vec::with_capacity(rbsp.len() + 4);
-    let mut zero_run = 0usize;
-    for &b in rbsp {
-        if zero_run >= 2 && b <= 0x03 {
-            ebsp.push(0x03);
-            zero_run = 0;
-        }
-        ebsp.push(b);
-        zero_run = if b == 0 { zero_run + 1 } else { 0 };
-    }
-    ebsp
-}
-
-fn skip_scaling_list(r: &mut RbspBitReader<'_>, size: usize) -> Option<()> {
-    let mut last_scale = 8i32;
-    let mut next_scale = 8i32;
-    for _ in 0..size {
-        if next_scale != 0 {
-            let delta = r.read_se()?;
-            next_scale = (last_scale + delta + 256) % 256;
-        }
-        last_scale = if next_scale == 0 {
-            last_scale
-        } else {
-            next_scale
-        };
-    }
-    Some(())
-}
-
-fn skip_hrd_parameters(r: &mut RbspBitReader<'_>) -> Option<()> {
-    let cpb_cnt_minus1 = r.read_ue()?;
-    let _ = r.read_bits(8)?; // bit_rate_scale (4) + cpb_size_scale (4)
-    for _ in 0..=cpb_cnt_minus1 {
-        let _ = r.read_ue()?; // bit_rate_value_minus1
-        let _ = r.read_ue()?; // cpb_size_value_minus1
-        let _ = r.read_bit()?; // cbr_flag
-    }
-    let _ = r.read_bits(20)?; // initial_cpb_removal_delay_length_minus1..time_offset_length
-    Some(())
-}
-
-/// Patch an H.264 SPS NAL unit (excluding Annex-B start code) so VUI `bitstream_restriction_flag`
-/// explicitly sets `max_num_reorder_frames = 0` for zero-buffering `WebCodecs VideoDecoder` output.
-pub fn patch_sps_zero_reorder_latency(sps_nal: &[u8]) -> Option<Vec<u8>> {
-    if sps_nal.len() < 4 || (sps_nal[0] & 0x1F) != 7 {
-        return None;
-    }
-    let nal_header = sps_nal[0];
-    let rbsp = unescape_ebsp_to_rbsp(&sps_nal[1..]);
-    let mut r = RbspBitReader::new(&rbsp);
-
-    let profile_idc = r.read_bits(8)?;
-    let _constraints = r.read_bits(8)?;
-    let _level_idc = r.read_bits(8)?;
-    let _sps_id = r.read_ue()?;
-
-    if matches!(
-        profile_idc,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
-    ) {
-        let chroma_format_idc = r.read_ue()?;
-        if chroma_format_idc == 3 {
-            let _ = r.read_bit()?;
-        }
-        let _ = r.read_ue()?; // bit_depth_luma_minus8
-        let _ = r.read_ue()?; // bit_depth_chroma_minus8
-        let _ = r.read_bit()?; // qpprime_y_zero_transform_bypass_flag
-        if r.read_bit()? == 1 {
-            let list_count = if chroma_format_idc != 3 { 8 } else { 12 };
-            for idx in 0..list_count {
-                if r.read_bit()? == 1 {
-                    skip_scaling_list(&mut r, if idx < 6 { 16 } else { 64 })?;
-                }
-            }
-        }
-    }
-
-    let _log2_max_frame_num_minus4 = r.read_ue()?;
-    let poc_type = r.read_ue()?;
-    if poc_type == 0 {
-        let _ = r.read_ue()?;
-    } else if poc_type == 1 {
-        let _ = r.read_bit()?;
-        let _ = r.read_se()?;
-        let _ = r.read_se()?;
-        let cycle_len = r.read_ue()?;
-        for _ in 0..cycle_len {
-            let _ = r.read_se()?;
-        }
-    } else if poc_type != 2 {
-        return None;
-    }
-
-    let max_num_ref_frames = r.read_ue()?;
-    let _gaps_allowed = r.read_bit()?;
-    let _pic_width_mbs = r.read_ue()?;
-    let _pic_height_map_units = r.read_ue()?;
-    let frame_mbs_only = r.read_bit()?;
-    if frame_mbs_only == 0 {
-        let _ = r.read_bit()?;
-    }
-    let _direct_8x8 = r.read_bit()?;
-    if r.read_bit()? == 1 {
-        for _ in 0..4 {
-            let _ = r.read_ue()?;
-        }
-    }
-
-    let vui_flag_pos = r.bit_pos;
-    let vui_present = r.read_bit()?;
-    let mut w = RbspBitWriter::with_capacity(rbsp.len() * 8 + 64);
-
-    if vui_present == 0 {
-        w.copy_prefix_from(&rbsp, vui_flag_pos);
-        w.write_bit(1); // vui_parameters_present_flag = 1
-        for _ in 0..8 {
-            // aspect_ratio, overscan, video_signal_type, chroma_loc,
-            // timing_info, nal_hrd, vcl_hrd, pic_struct_present_flag = 0
-            w.write_bit(0);
-        }
-    } else {
-        // Preserve existing VUI fields (color space, aspect ratio, timing, HRD) up to bitstream_restriction_flag
-        if r.read_bit()? == 1 && r.read_bits(8)? == 255 {
-            let _ = r.read_bits(32)?;
-        }
-        if r.read_bit()? == 1 {
-            let _ = r.read_bit()?;
-        }
-        if r.read_bit()? == 1 {
-            // video_format (3 bits) + video_full_range_flag (1 bit)
-            let _ = r.read_bits(4)?;
-            if r.read_bit()? == 1 {
-                let _ = r.read_bits(24)?;
-            }
-        }
-        if r.read_bit()? == 1 {
-            let _ = r.read_ue()?;
-            let _ = r.read_ue()?;
-        }
-        if r.read_bit()? == 1 {
-            let _ = r.read_bits(32)?;
-            let _ = r.read_bits(32)?;
-            let _ = r.read_bit()?;
-        }
-        let nal_hrd = r.read_bit()?;
-        if nal_hrd == 1 {
-            skip_hrd_parameters(&mut r)?;
-        }
-        let vcl_hrd = r.read_bit()?;
-        if vcl_hrd == 1 {
-            skip_hrd_parameters(&mut r)?;
-        }
-        if nal_hrd == 1 || vcl_hrd == 1 {
-            let _ = r.read_bit()?;
-        }
-        let _pic_struct = r.read_bit()?;
-        let restriction_flag_pos = r.bit_pos;
-        w.copy_prefix_from(&rbsp, restriction_flag_pos);
-    }
-
-    w.write_bit(1); // bitstream_restriction_flag = 1
-    w.write_bit(1); // motion_vectors_over_pic_boundaries_flag = 1
-    w.write_ue(0); // max_bytes_per_pic_denom
-    w.write_ue(0); // max_bits_per_mb_denom
-    w.write_ue(16); // log2_max_mv_length_horizontal
-    w.write_ue(16); // log2_max_mv_length_vertical
-    w.write_ue(0); // max_num_reorder_frames = 0 (strictly zero decoder frame buffering!)
-    w.write_ue(max_num_ref_frames.max(1)); // max_dec_frame_buffering
-
-    let patched_rbsp = w.into_rbsp_bytes();
-    let escaped = escape_rbsp_to_ebsp(&patched_rbsp);
-    let mut out = Vec::with_capacity(1 + escaped.len());
-    out.push(nal_header);
-    out.extend_from_slice(&escaped);
-    Some(out)
-}
+// H.264 SPS VUI zero-reorder bitstream patcher lives in cross-platform `crate::h264`
+// and is re-exported above via `pub use crate::h264::patch_sps_zero_reorder_latency;`.

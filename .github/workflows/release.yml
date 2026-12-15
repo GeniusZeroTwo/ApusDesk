@@ -64,6 +64,9 @@ jobs:
       - name: Run protocol, networking, capture & control unit tests on Windows
         run: cargo test -p zerotwo-proto -p zerotwo-net -p zerotwo-capture -p zerotwo-control
 
+      - name: Check Windows host security context
+        run: cargo test -p zerotwo-agent --lib windows_host::tests
+
       - name: Build & package unified Windows ApusDesk.exe
         shell: pwsh
         run: ./scripts/package-windows.ps1

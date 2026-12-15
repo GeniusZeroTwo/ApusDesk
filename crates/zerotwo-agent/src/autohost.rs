@@ -1,10 +1,8 @@
 //! Unified controlled-agent hosting, hot-reloadable permissions/tokens, ticket export,
-//! and cross-platform OS login auto-start (`HKCU\...\Run` on Windows, `LaunchAgents` on macOS).
+//! and cross-platform OS login auto-start (Run / Task Scheduler on Windows, LaunchAgents on macOS).
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "windows")]
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -408,13 +406,6 @@ pub fn current_executable_string() -> String {
 // Cross-Platform Login Auto-Start (Windows HKCU\...\Run & macOS LaunchAgents)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "windows")]
-const WIN_RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(target_os = "windows")]
-const WIN_RUN_VALUE_NAME: &str = "ApusDeskAgent";
-#[cfg(target_os = "windows")]
-const LEGACY_WIN_RUN_VALUE_NAME: &str = "ZeroTwoAgent";
-
 #[cfg(target_os = "macos")]
 fn macos_launch_agent_plist_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| {
@@ -443,14 +434,7 @@ static AUTOSTART_STATUS_CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex
 fn query_os_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["query", WIN_RUN_REG_KEY, "/v", WIN_RUN_VALUE_NAME])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        crate::windows_host::normal_login() || crate::windows_host::admin_login().unwrap_or(false)
     }
     #[cfg(target_os = "macos")]
     {
@@ -467,76 +451,46 @@ fn query_os_autostart_enabled() -> bool {
 /// Check whether OS login auto-start is currently registered for ZeroTwo.
 ///
 /// Caches the result for 60s (and invalidates immediately on `set_autostart_enabled`) so frequent
-/// UI status polls never spawn background `reg.exe` processes on Windows.
+/// UI status polls don't repeatedly query Task Scheduler.
 pub fn is_autostart_enabled() -> bool {
+    let mut cache = AUTOSTART_STATUS_CACHE.lock();
+    if let Some((at, enabled)) = *cache
+        && at.elapsed() < Duration::from_secs(60)
     {
-        let guard = AUTOSTART_STATUS_CACHE.lock();
-        if let Some((at, enabled)) = *guard
-            && at.elapsed() < Duration::from_secs(60)
-        {
-            return enabled;
-        }
+        return enabled;
     }
     let actual = query_os_autostart_enabled();
-    *AUTOSTART_STATUS_CACHE.lock() = Some((std::time::Instant::now(), actual));
+    *cache = Some((std::time::Instant::now(), actual));
     actual
 }
 
 /// Enable or disable OS login silent background auto-start (`--background`).
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool> {
-    let result = set_autostart_enabled_inner(enabled)?;
-    *AUTOSTART_STATUS_CACHE.lock() = Some((std::time::Instant::now(), result));
-    Ok(result)
+    // The standalone daemon also calls this on ordinary launches. Only an
+    // explicit mode change from Settings should replace an existing login task.
+    #[cfg(windows)]
+    if enabled && crate::windows_host::admin_login().unwrap_or(false) {
+        return Ok(true);
+    }
+    set_login_mode(enabled, false)
 }
 
+pub fn set_login_mode(enabled: bool, admin: bool) -> Result<bool> {
+    let mut cache = AUTOSTART_STATUS_CACHE.lock();
+    *cache = None;
+    #[cfg(windows)]
+    crate::windows_host::set_login(enabled, admin)?;
+    #[cfg(not(windows))]
+    let enabled = {
+        anyhow::ensure!(!admin, "管理员自启仅适用于 Windows");
+        set_autostart_enabled_inner(enabled)?
+    };
+    *cache = Some((std::time::Instant::now(), enabled));
+    Ok(enabled)
+}
+
+#[cfg(not(windows))]
 fn set_autostart_enabled_inner(enabled: bool) -> Result<bool> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "delete",
-                WIN_RUN_REG_KEY,
-                "/v",
-                LEGACY_WIN_RUN_VALUE_NAME,
-                "/f",
-            ])
-            .output();
-        if enabled {
-            let exe = preferred_autostart_executable()?;
-            let cmd_val = format!("\"{}\" --minimized", exe.display());
-            let out = Command::new("reg")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "add",
-                    WIN_RUN_REG_KEY,
-                    "/v",
-                    WIN_RUN_VALUE_NAME,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &cmd_val,
-                    "/f",
-                ])
-                .output()
-                .context("failed running reg.exe to configure Windows auto-start")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "reg add failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(true)
-        } else {
-            let _ = Command::new("reg")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["delete", WIN_RUN_REG_KEY, "/v", WIN_RUN_VALUE_NAME, "/f"])
-                .output();
-            Ok(false)
-        }
-    }
     #[cfg(target_os = "macos")]
     {
         let plist_path = macos_launch_agent_plist_path()

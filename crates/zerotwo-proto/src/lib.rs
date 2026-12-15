@@ -131,8 +131,8 @@ impl CandidateKind {
     pub fn priority_rank(&self) -> u8 {
         match self {
             Self::Lan => 1,
-            Self::VirtualOverlay { .. } => 2,
-            Self::PublicIpv6 => 3,
+            Self::PublicIpv6 => 2,
+            Self::VirtualOverlay { .. } => 3,
             Self::StunReflexive {
                 symmetric_nat_hint: false,
             } => 4,
@@ -882,6 +882,10 @@ pub enum RpcRequest {
         /// frames. Older clients omit this field and still receive the cursor.
         #[serde(default)]
         hide_cursor: bool,
+        /// Negotiates per-GOP persistent QUIC unidirectional media streams (`ZTG1`) when both
+        /// peers support it. Defaults to `false` for 100% bidirectional compatibility with `v0.7.9`.
+        #[serde(default)]
+        supports_gop_stream: bool,
     },
     /// Picture Loss Indication (PLI): asks agent to emit an immediate full IDR/Keyframe.
     RequestKeyFrame,
@@ -983,6 +987,10 @@ pub enum RpcResponse {
     Events {
         latest_seq: u64,
         events: Vec<AgentEvent>,
+        /// A Windows foreground or pointer target has higher integrity than
+        /// the input sender. This is a risk indicator, not an OS error code.
+        #[serde(default)]
+        higher_integrity_window: bool,
     },
     P2pCandidates {
         agent_candidates: Vec<CandidateAddr>,
@@ -1008,6 +1016,7 @@ pub const DGRAM_TAG_CURSOR_SHAPE: u8 = 0x03;
 pub const DGRAM_TAG_CURSOR_POSITION: u8 = 0x04;
 pub const DGRAM_TAG_MEDIA_STATS: u8 = 0x05;
 pub const DGRAM_TAG_MEDIA_PIPELINE: u8 = 0x06;
+pub const DGRAM_TAG_FAST_SCROLL: u8 = 0x07;
 
 /// Separate from the fixed seven-byte stats packet so older controllers still
 /// get the original FPS counters. Never transmit images or host identifiers.
@@ -1420,21 +1429,68 @@ impl CursorShapeDatagram {
     }
 }
 
+/// Compact 21-byte 0-RTT high-frequency trackpad / mouse wheel packet for QUIC Datagram sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastScrollDatagram {
+    pub seq: u32,
+    pub monitor_id: u32,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub delta_x: i16,
+    pub delta_y: i16,
+}
+
+impl FastScrollDatagram {
+    pub const LEN: usize = 21;
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(Self::LEN);
+        buf.put_u8(DGRAM_TAG_FAST_SCROLL);
+        buf.put_u32(self.seq);
+        buf.put_u32(self.monitor_id);
+        buf.put_i32(self.logical_x);
+        buf.put_i32(self.logical_y);
+        buf.put_i16(self.delta_x);
+        buf.put_i16(self.delta_y);
+        buf.freeze()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != Self::LEN || buf[0] != DGRAM_TAG_FAST_SCROLL {
+            return None;
+        }
+        Some(Self {
+            seq: u32::from_be_bytes(buf[1..5].try_into().ok()?),
+            monitor_id: u32::from_be_bytes(buf[5..9].try_into().ok()?),
+            logical_x: i32::from_be_bytes(buf[9..13].try_into().ok()?),
+            logical_y: i32::from_be_bytes(buf[13..17].try_into().ok()?),
+            delta_x: i16::from_be_bytes(buf[17..19].try_into().ok()?),
+            delta_y: i16::from_be_bytes(buf[19..21].try_into().ok()?),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // QUIC Unidirectional Stream Plane: Zero-Drop 60fps Dirty-Rect & H.264 Frames
 // ---------------------------------------------------------------------------
 
 pub const UNI_MEDIA_STREAM_MAGIC: &[u8; 4] = b"ZTM2";
+/// Stream header magic for persistent per-GOP unidirectional media streams (`ZTG1`),
+/// followed by sequential `[u32 big-endian frame_len][ZTM2 UniMediaFrame bytes]` packets.
+pub const GOP_MEDIA_STREAM_MAGIC: &[u8; 4] = b"ZTG1";
 
 /// A single dirty sub-rectangle (or full canvas when `x=0, y=0, w=width, h=height`)
 /// inside a `UniMediaFrame`.
+///
+/// `data` is stored as ref-counted `Bytes` so `UniMediaFrame::decode_bytes` slices each
+/// rectangle directly out of the received wire buffer (`Bytes::slice`) with zero heap copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaRect {
     pub x: u16,
     pub y: u16,
     pub w: u16,
     pub h: u16,
-    pub data: Vec<u8>,
+    pub data: Bytes,
 }
 
 /// Compact binary media frame transmitted over a QUIC Unidirectional Stream (`ZTM2`),
@@ -1525,7 +1581,9 @@ impl UniMediaFrame {
         out
     }
 
-    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+    /// Zero-copy decoder extracting every `MediaRect::data` via `Bytes::slice(...)` directly
+    /// from `buf` without allocating or copying per-rectangle payloads.
+    pub fn decode_bytes(buf: Bytes) -> Result<Self, ProtoError> {
         if buf.len() < Self::HEADER_LEN || &buf[0..4] != UNI_MEDIA_STREAM_MAGIC {
             return Err(ProtoError::InvalidDatagram(
                 "invalid ZTM2 unidirectional media header".into(),
@@ -1569,7 +1627,7 @@ impl UniMediaFrame {
                 y,
                 w,
                 h,
-                data: buf[pos..pos + len].to_vec(),
+                data: buf.slice(pos..pos + len),
             });
             pos += len;
         }
@@ -1594,6 +1652,124 @@ impl UniMediaFrame {
             cursor_shape,
         })
     }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        Self::decode_bytes(Bytes::copy_from_slice(buf))
+    }
+}
+
+/// Frame an encoded `ZTM2` [`UniMediaFrame`] for transmission on a persistent per-GOP
+/// unidirectional QUIC stream (`ZTG1`).
+///
+/// The first frame written to a newly opened GOP stream sets `prepend_stream_magic = true`
+/// (`[b"ZTG1"][u32 len][ZTM2 payload]`); subsequent delta frames on the same GOP stream set
+/// `prepend_stream_magic = false` (`[u32 len][ZTM2 payload]`).
+pub fn frame_gop_stream_packet(ztm2_bytes: &[u8], prepend_stream_magic: bool) -> Bytes {
+    let prefix_len = if prepend_stream_magic { 8 } else { 4 };
+    let mut out = BytesMut::with_capacity(prefix_len + ztm2_bytes.len());
+    if prepend_stream_magic {
+        out.extend_from_slice(GOP_MEDIA_STREAM_MAGIC);
+    }
+    out.put_u32(ztm2_bytes.len() as u32);
+    out.extend_from_slice(ztm2_bytes);
+    out.freeze()
+}
+
+/// Discriminates whether an incoming unidirectional media stream used the legacy `v0.7.9`
+/// single-frame format (`ZTM2`) or a persistent per-GOP stream (`ZTG1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniMediaStreamKind {
+    Empty,
+    LegacySingleFrame,
+    PersistentGop,
+}
+
+/// Incrementally decode incoming unidirectional media stream frames, transparently supporting both:
+/// - **Legacy `v0.7.9` single-frame streams (`ZTM2`)** (including 17-byte `cursor_only` streams), and
+/// - **Persistent per-GOP streams (`ZTG1`)**, pushing each frame to `on_frame` immediately as soon
+///   as its `[u32 len][ZTM2 payload]` arrives without waiting for stream EOF.
+///
+/// If a persistent `ZTG1` GOP stream is `reset()` mid-frame (e.g., on PLI recovery or send backlog
+/// HOL-blocking shedding), all already-delivered frames remain intact and the partial trailing
+/// bytes are discarded cleanly (`Ok(UniMediaStreamKind::PersistentGop)`).
+pub async fn drain_uni_media_stream<R, F, Fut>(
+    mut reader: R,
+    mut on_frame: F,
+) -> Result<UniMediaStreamKind, ProtoError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(UniMediaStreamKind, UniMediaFrame) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut magic = [0u8; 4];
+    let mut magic_read = 0usize;
+    while magic_read < 4 {
+        match reader.read(&mut magic[magic_read..]).await {
+            Ok(0) => return Ok(UniMediaStreamKind::Empty),
+            Ok(n) => magic_read += n,
+            Err(e) if magic_read == 0 && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(UniMediaStreamKind::Empty);
+            }
+            Err(_) => return Ok(UniMediaStreamKind::Empty),
+        }
+    }
+
+    if &magic == UNI_MEDIA_STREAM_MAGIC {
+        let mut buf = BytesMut::with_capacity(1024);
+        buf.extend_from_slice(&magic);
+        loop {
+            if buf.len() > MAX_FRAME_SIZE {
+                return Err(ProtoError::FrameTooLarge(buf.len()));
+            }
+            buf.reserve(16 * 1024);
+            match reader.read_buf(&mut buf).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => return Ok(UniMediaStreamKind::LegacySingleFrame),
+            }
+        }
+        if buf.len() > MAX_FRAME_SIZE {
+            return Err(ProtoError::FrameTooLarge(buf.len()));
+        }
+        let frame = UniMediaFrame::decode_bytes(buf.freeze())?;
+        let _ = on_frame(UniMediaStreamKind::LegacySingleFrame, frame).await;
+        return Ok(UniMediaStreamKind::LegacySingleFrame);
+    }
+
+    if &magic == GOP_MEDIA_STREAM_MAGIC {
+        loop {
+            let mut len_buf = [0u8; 4];
+            let mut hdr_read = 0usize;
+            while hdr_read < 4 {
+                match reader.read(&mut len_buf[hdr_read..]).await {
+                    Ok(0) => return Ok(UniMediaStreamKind::PersistentGop),
+                    Ok(n) => hdr_read += n,
+                    Err(_) => return Ok(UniMediaStreamKind::PersistentGop),
+                }
+            }
+            let frame_len = u32::from_be_bytes(len_buf) as usize;
+            if !(UniMediaFrame::HEADER_LEN..=MAX_FRAME_SIZE).contains(&frame_len) {
+                return Err(ProtoError::FrameTooLarge(frame_len));
+            }
+            let mut payload = BytesMut::with_capacity(frame_len.min(64 * 1024));
+            let mut limited = (&mut reader).take(frame_len as u64);
+            while payload.len() < frame_len {
+                payload.reserve((frame_len - payload.len()).min(64 * 1024));
+                match limited.read_buf(&mut payload).await {
+                    Ok(0) | Err(_) => return Ok(UniMediaStreamKind::PersistentGop),
+                    Ok(_) => {}
+                }
+            }
+            let frame = UniMediaFrame::decode_bytes(payload.freeze())?;
+            if !on_frame(UniMediaStreamKind::PersistentGop, frame).await {
+                return Ok(UniMediaStreamKind::PersistentGop);
+            }
+        }
+    }
+
+    Err(ProtoError::InvalidDatagram(
+        "invalid uni media stream magic".into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,6 +1871,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_privilege_hint_is_compatible_with_legacy_heartbeats() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum OldReply {
+            Events {
+                latest_seq: u64,
+                events: Vec<AgentEvent>,
+            },
+        }
+        let old = OldReply::Events {
+            latest_seq: 7,
+            events: vec![],
+        };
+        let bytes = rmp_serde::to_vec_named(&old).unwrap();
+        assert!(matches!(
+            rmp_serde::from_slice::<RpcResponse>(&bytes).unwrap(),
+            RpcResponse::Events {
+                latest_seq: 7,
+                higher_integrity_window: false,
+                ..
+            }
+        ));
+        let new = RpcResponse::Events {
+            latest_seq: 8,
+            events: vec![],
+            higher_integrity_window: true,
+        };
+        let bytes = rmp_serde::to_vec_named(&new).unwrap();
+        assert!(matches!(
+            rmp_serde::from_slice::<OldReply>(&bytes).unwrap(),
+            OldReply::Events { latest_seq: 8, .. }
+        ));
+    }
+
+    #[test]
     fn pipeline_diagnostics_are_bounded_and_independent_of_legacy_stats() {
         let info = MediaPipeline {
             capture: "Windows Graphics Capture".into(),
@@ -1777,6 +1988,14 @@ mod tests {
             }
         );
         assert_eq!(decoded.virtual_overlay_candidates().len(), 1);
+        assert!(
+            CandidateKind::PublicIpv6.priority_rank()
+                < CandidateKind::VirtualOverlay {
+                    provider: OverlayProvider::Tailscale
+                }
+                .priority_rank(),
+            "native PublicIpv6 must rank ahead of VirtualOverlay"
+        );
 
         // Reject malformed or empty-token tickets
         assert!(ConnectionTicket::decode("bad_prefix").is_err());
@@ -2087,21 +2306,30 @@ mod tests {
                     y: 256,
                     w: 256,
                     h: 128,
-                    data: vec![0xff, 0xd8, 0xff, 0xd9],
+                    data: vec![0xff, 0xd8, 0xff, 0xd9].into(),
                 },
                 MediaRect {
                     x: 1680,
                     y: 960,
                     w: 240,
                     h: 120,
-                    data: vec![1, 2, 3, 4, 5],
+                    data: vec![1, 2, 3, 4, 5].into(),
                 },
             ],
             cursor_shape: None,
         };
-        let bytes = frame.encode();
-        let decoded = UniMediaFrame::decode(&bytes).expect("decode UniMediaFrame");
+        let bytes = Bytes::from(frame.encode());
+        let base_ptr = bytes.as_ptr();
+        let decoded = UniMediaFrame::decode_bytes(bytes.clone()).expect("decode UniMediaFrame");
         assert_eq!(decoded, frame);
+        // Verify `decode_bytes` slices payload rects directly out of `bytes` with zero copies!
+        let expected_r0_ptr = unsafe {
+            base_ptr.add(UniMediaFrame::HEADER_LEN + UniMediaFrame::RECT_HEADER_LEN)
+        };
+        assert!(
+            std::ptr::eq(decoded.rects[0].data.as_ptr(), expected_r0_ptr),
+            "UniMediaFrame::decode_bytes must zero-copy slice rect payload via Bytes::slice"
+        );
     }
 
     #[test]
@@ -2167,7 +2395,7 @@ mod tests {
                     y,
                     w,
                     h,
-                    data: buf[pos..pos + len].to_vec(),
+                    data: buf[pos..pos + len].to_vec().into(),
                 });
                 pos += len;
             }
@@ -2186,7 +2414,7 @@ mod tests {
                 y: 0,
                 w: 1920,
                 h: 1080,
-                data: vec![0, 0, 0, 1, 0x67, 0x64],
+                data: vec![0, 0, 0, 1, 0x67, 0x64].into(),
             }],
             cursor_shape: Some(RemoteCursorShape::ResizeEW),
         };
@@ -2220,6 +2448,175 @@ mod tests {
         let dgram_bytes = dgram.encode();
         assert_eq!(dgram_bytes.len(), CursorShapeDatagram::LEN);
         assert_eq!(CursorShapeDatagram::decode(&dgram_bytes), Some(dgram));
+    }
+
+    #[tokio::test]
+    async fn fast_scroll_datagram_and_gop_stream_incremental_and_v079_compat() {
+        // 1. 21-byte FastScrollDatagram roundtrip + boundary & malformed rejection
+        let scroll = FastScrollDatagram {
+            seq: 42,
+            monitor_id: 1,
+            logical_x: 1440,
+            logical_y: -320,
+            delta_x: -18,
+            delta_y: 120,
+        };
+        let enc = scroll.encode();
+        assert_eq!(enc.len(), FastScrollDatagram::LEN);
+        assert_eq!(FastScrollDatagram::decode(&enc), Some(scroll));
+        assert!(FastScrollDatagram::decode(&enc[..20]).is_none());
+        assert!(FastPointerDatagram::decode(&enc).is_none());
+
+        // 2. Bidirectional v0.7.9 ConfigureLiveStream MessagePack compatibility
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "method", rename_all = "snake_case")]
+        enum LegacyV079Request {
+            ConfigureLiveStream {
+                enabled: bool,
+                monitor_id: Option<u32>,
+                fps: u8,
+                max_dimension: u32,
+                quality: u8,
+                codec: LiveMediaCodec,
+                #[serde(default)]
+                prefer_uni_stream: bool,
+                #[serde(default)]
+                hide_cursor: bool,
+            },
+        }
+        let legacy_msg = LegacyV079Request::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(0),
+            fps: 60,
+            max_dimension: 3840,
+            quality: 90,
+            codec: LiveMediaCodec::H264AnnexB,
+            prefer_uni_stream: true,
+            hide_cursor: false,
+        };
+        let legacy_bytes = rmp_serde::to_vec_named(&legacy_msg).unwrap();
+        match rmp_serde::from_slice::<RpcRequest>(&legacy_bytes).unwrap() {
+            RpcRequest::ConfigureLiveStream {
+                prefer_uni_stream,
+                supports_gop_stream,
+                ..
+            } => {
+                assert!(prefer_uni_stream);
+                assert!(!supports_gop_stream, "v0.7.9 peer must default to ZTM2");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let modern_msg = RpcRequest::ConfigureLiveStream {
+            enabled: true,
+            monitor_id: Some(0),
+            fps: 60,
+            max_dimension: 3840,
+            quality: 90,
+            codec: LiveMediaCodec::H264AnnexB,
+            prefer_uni_stream: true,
+            hide_cursor: false,
+            supports_gop_stream: true,
+        };
+        let modern_bytes = rmp_serde::to_vec_named(&modern_msg).unwrap();
+        match rmp_serde::from_slice::<LegacyV079Request>(&modern_bytes).unwrap() {
+            LegacyV079Request::ConfigureLiveStream {
+                enabled,
+                prefer_uni_stream,
+                ..
+            } => {
+                assert!(enabled);
+                assert!(prefer_uni_stream);
+            }
+        }
+
+        // 3. Persistent ZTG1 GOP stream delivers frames incrementally BEFORE stream EOF,
+        //    and cleanly discards partial trailing bytes on mid-frame reset
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (tx_seen, mut rx_seen) = tokio::sync::mpsc::unbounded_channel();
+        let drain_task = tokio::spawn(async move {
+            drain_uni_media_stream(reader, move |kind, frame| {
+                assert_eq!(kind, UniMediaStreamKind::PersistentGop);
+                let tx = tx_seen.clone();
+                async move { tx.send(frame).is_ok() }
+            })
+            .await
+        });
+
+        let kf = UniMediaFrame {
+            frame_id: 100,
+            codec: LiveMediaCodec::H264AnnexB,
+            keyframe: true,
+            stationary_sharpen: false,
+            width: 1920,
+            height: 1080,
+            rects: vec![MediaRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                data: Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]),
+            }],
+            cursor_shape: Some(RemoteCursorShape::Default),
+        };
+        let pf = UniMediaFrame {
+            frame_id: 101,
+            codec: LiveMediaCodec::H264AnnexB,
+            keyframe: false,
+            stationary_sharpen: false,
+            width: 1920,
+            height: 1080,
+            rects: vec![MediaRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                data: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x9a]),
+            }],
+            cursor_shape: None,
+        };
+
+        // Write IDR frame on open stream (NO EOF yet!) -> must arrive immediately!
+        let pkt0 = frame_gop_stream_packet(&kf.encode(), true);
+        writer.write_all(&pkt0).await.unwrap();
+        let got0 = tokio::time::timeout(std::time::Duration::from_millis(200), rx_seen.recv())
+            .await
+            .expect("frame 0 delivered incrementally before EOF")
+            .unwrap();
+        assert_eq!(got0, kf);
+
+        // Write P-frame on same open stream -> must arrive immediately!
+        let pkt1 = frame_gop_stream_packet(&pf.encode(), false);
+        writer.write_all(&pkt1).await.unwrap();
+        let got1 = tokio::time::timeout(std::time::Duration::from_millis(200), rx_seen.recv())
+            .await
+            .expect("frame 1 delivered incrementally before EOF")
+            .unwrap();
+        assert_eq!(got1, pf);
+
+        // Simulate mid-frame QUIC stream reset (partial header + truncated payload + drop)
+        let partial = frame_gop_stream_packet(&pf.encode(), false);
+        writer.write_all(&partial[..10]).await.unwrap();
+        drop(writer);
+        let kind = drain_task
+            .await
+            .unwrap()
+            .expect("clean exit on mid-frame reset");
+        assert_eq!(kind, UniMediaStreamKind::PersistentGop);
+        assert!(rx_seen.try_recv().is_err());
+
+        // 4. Legacy v0.7.9 single-frame ZTM2 stream still decodes cleanly through drain_uni_media_stream
+        let legacy_wire = kf.encode();
+        let mut legacy_seen = Vec::new();
+        let legacy_kind = drain_uni_media_stream(std::io::Cursor::new(legacy_wire), |kind, f| {
+            assert_eq!(kind, UniMediaStreamKind::LegacySingleFrame);
+            legacy_seen.push(f);
+            async { true }
+        })
+        .await
+        .expect("legacy ZTM2 stream");
+        assert_eq!(legacy_kind, UniMediaStreamKind::LegacySingleFrame);
+        assert_eq!(legacy_seen, vec![kf]);
     }
 
     #[tokio::test]

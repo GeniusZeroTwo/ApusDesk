@@ -30,10 +30,11 @@ use tracing_subscriber::EnvFilter;
 use zerotwo_agent::autohost::{
     CredentialRefreshMode, HostedAgentHandle, HostedAgentOptions, HostedAgentStatus,
     PersistedMeshSettings, default_config_dir, is_autostart_enabled, load_persisted_mesh_settings,
-    save_persisted_mesh_settings, set_autostart_enabled, set_persisted_credential_mode,
+    save_persisted_mesh_settings, set_login_mode, set_persisted_credential_mode,
 };
 use zerotwo_control::{
-    INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, run_native_overlay_helper_from_stdin,
+    INTERNAL_OVERLAY_HELPER_FLAG, init_platform_dpi_awareness, os_clipboard_change_token,
+    run_native_overlay_helper_from_stdin,
 };
 use zerotwo_mcp::{
     DirectQuicBackend, LocalIpcBackend, LocalIpcHub, McpApprovalDecision, McpControllerGuardMode,
@@ -47,10 +48,10 @@ use zerotwo_net::{
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorPositionDatagram,
     CursorShapeDatagram, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram,
-    KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MAX_FRAME_SIZE, MediaFrameReassembler,
+    FastScrollDatagram, KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MediaFrameReassembler,
     MediaRect, MediaStatsDatagram, MouseButtonKind, MouseCommand, PermissionLevel,
-    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, seq_is_newer,
-    seq_is_older_or_equal,
+    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, UniMediaStreamKind,
+    drain_uni_media_stream, seq_is_newer, seq_is_older_or_equal,
 };
 
 struct GuiSessionWorkers {
@@ -98,6 +99,7 @@ impl LiveStreamPrefs {
             codec: self.codec,
             prefer_uni_stream: true,
             hide_cursor: self.hide_cursor,
+            supports_gop_stream: true,
         }
     }
 }
@@ -113,11 +115,12 @@ impl Drop for AbortOnDrop {
 pub(crate) const MEDIA_BATCH_MAGIC: &[u8; 4] = b"ZTFB";
 pub(crate) const ZTFB_FLAG_HAS_CURSOR: u8 = 0x01;
 const MEDIA_WAKEUP_WATCHDOG: Duration = Duration::from_millis(250);
+const MAX_CONCURRENT_PARKED_PULLS: usize = 2;
 
 /// Gentle background P2P roaming re-probe schedule (`0s` initial, `3s` post-UPnP/NAT-PMP settle,
-/// then `18s`, `45s`, and periodic `90s` checks while on a `> 45ms` external Virtual Overlay).
+/// then `18s`, `45s`, and periodic `90s` checks while on any external Virtual Overlay).
 pub(crate) const P2P_ROAMING_BACKOFF_SECS: &[u64] = &[0, 3, 18, 45, 90];
-pub(crate) const P2P_OVERLAY_ROAMING_RTT_THRESHOLD: Duration = Duration::from_millis(45);
+pub(crate) const P2P_OVERLAY_ROAMING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
 
 pub(crate) fn p2p_roaming_retry_delay(attempt_idx: usize) -> Duration {
     let secs = P2P_ROAMING_BACKOFF_SECS
@@ -129,9 +132,18 @@ pub(crate) fn p2p_roaming_retry_delay(attempt_idx: usize) -> Duration {
 
 pub(crate) fn should_attempt_p2p_roaming_probe(
     is_external_overlay: bool,
-    clean_rtt: Duration,
+    _clean_rtt: Duration,
 ) -> bool {
-    is_external_overlay && clean_rtt > P2P_OVERLAY_ROAMING_RTT_THRESHOLD
+    // All external VirtualOverlay sessions probe background upgrade to native Direct UDP P2P
+    // regardless of whether current overlay RTT is below 40ms, shedding userspace TUN overhead.
+    is_external_overlay
+}
+
+/// Adaptive out-of-order media frame reorder deadline: `(1.5 * rtt + 25ms).clamp(40ms, 350ms)`.
+pub(crate) fn compute_reorder_deadline_duration(rtt: Duration) -> Duration {
+    let rtt_us = rtt.as_micros().min(u128::from(u64::MAX / 4)) as u64;
+    let adaptive_us = (rtt_us * 3 / 2).saturating_add(25_000);
+    Duration::from_micros(adaptive_us).clamp(Duration::from_millis(40), Duration::from_millis(350))
 }
 
 /// Find the oldest `frame_id` in `reorder_buf` using RFC 1982 wraparound-safe serial order
@@ -154,9 +166,10 @@ pub(crate) struct MediaFrameInbox {
     latest_cursor_shape: Option<RemoteCursorShape>,
     cursor_dirty: bool,
     highest_cursor_seq: Option<u32>,
-    waiting_pull: std::sync::Weak<tokio::sync::Notify>,
+    waiting_pulls: VecDeque<(Option<usize>, std::sync::Weak<tokio::sync::Notify>)>,
     wakeup_armed: bool,
     wakeup_armed_at: Option<std::time::Instant>,
+    next_media_batch_seq: u16,
 }
 
 /// Remove earlier `MediaRect`s that are 100% covered by any subsequent `MediaRect` in `rects`,
@@ -192,9 +205,26 @@ pub(crate) fn cull_occluded_media_rects(rects: &mut Vec<MediaRect>) {
 }
 
 impl MediaFrameInbox {
+    fn prune_dead_waiters(&mut self) {
+        self.waiting_pulls.retain(|(_, w)| w.strong_count() > 0);
+    }
+
+    fn pop_next_live_waiter(&mut self) -> Option<Arc<tokio::sync::Notify>> {
+        while let Some((waiter_conn, weak)) = self.waiting_pulls.pop_front() {
+            if waiter_conn == self.active_conn_id
+                && let Some(waiter) = weak.upgrade()
+            {
+                return Some(waiter);
+            }
+        }
+        None
+    }
+
     pub(crate) fn clear(&mut self) {
-        if let Some(waiter) = std::mem::take(&mut self.waiting_pull).upgrade() {
-            waiter.notify_one();
+        for (_, weak) in self.waiting_pulls.drain(..) {
+            if let Some(waiter) = weak.upgrade() {
+                waiter.notify_one();
+            }
         }
         self.active_conn_id = None;
         self.frames.clear();
@@ -210,29 +240,59 @@ impl MediaFrameInbox {
         self.active_conn_id = Some(conn_id);
     }
 
-    // While streaming, park one WebView request until the next frame arrives,
-    // avoiding an event + JS round trip per refresh. A quiet desktop goes back
-    // to edge-triggered wakeups. Never let a previous session drain the new one.
+    // While streaming, allow up to two concurrent pipelined WebView `pull_media_frames`
+    // requests to park in FIFO order so reader #2 catches Frame N+1 with zero IPC empty
+    // window while reader #1 transfers Frame N. Connection-ID fenced across hot-upgrades.
     async fn pull(inbox: &Mutex<Self>) -> Vec<u8> {
-        let waiter = {
+        let (parked_conn_id, waiter) = {
             let mut queue = inbox.lock();
-            if queue.waiting_pull.strong_count() != 0 {
-                return Vec::new();
-            }
-            if queue.active_conn_id.is_none() || queue.cursor_dirty || !queue.frames.is_empty() {
+            queue.prune_dead_waiters();
+            if queue.waiting_pulls.is_empty()
+                && (queue.active_conn_id.is_none()
+                    || queue.cursor_dirty
+                    || !queue.frames.is_empty())
+            {
                 return queue.drain_packed_binary();
             }
+            if queue.waiting_pulls.len() >= MAX_CONCURRENT_PARKED_PULLS {
+                return Vec::new();
+            }
+            let conn_id = queue.active_conn_id;
             let waiter = Arc::new(tokio::sync::Notify::new());
-            queue.waiting_pull = Arc::downgrade(&waiter);
-            waiter
+            queue.waiting_pulls.push_back((conn_id, Arc::downgrade(&waiter)));
+            (conn_id, waiter)
         };
         let _ = tokio::time::timeout(Duration::from_millis(100), waiter.notified()).await;
         let mut queue = inbox.lock();
-        if !queue.waiting_pull.ptr_eq(&Arc::downgrade(&waiter)) {
+        let weak_self = Arc::downgrade(&waiter);
+        let was_still_queued = if let Some(pos) = queue
+            .waiting_pulls
+            .iter()
+            .position(|(_, w)| w.ptr_eq(&weak_self))
+        {
+            queue.waiting_pulls.remove(pos);
+            true
+        } else {
+            false
+        };
+        if queue.active_conn_id != parked_conn_id {
             return Vec::new();
         }
-        queue.waiting_pull = std::sync::Weak::new();
-        queue.drain_packed_binary()
+        // If timed out while still in `waiting_pulls` and another earlier waiter is ahead, don't cut in line.
+        if was_still_queued && !queue.waiting_pulls.is_empty() {
+            queue.prune_dead_waiters();
+            if !queue.waiting_pulls.is_empty() {
+                return Vec::new();
+            }
+        }
+        let batch = queue.drain_packed_binary();
+        // If additional frames arrived while draining and a 2nd pipelined reader is parked, wake it too.
+        if (queue.cursor_dirty || !queue.frames.is_empty())
+            && let Some(next_waiter) = queue.pop_next_live_waiter()
+        {
+            next_waiter.notify_one();
+        }
+        batch
     }
 
     #[cfg(test)]
@@ -331,11 +391,17 @@ impl MediaFrameInbox {
             self.wakeup_armed = true;
             self.wakeup_armed_at = Some(now);
             if !watchdog_expired
-                && let Some(waiter) = self.waiting_pull.upgrade()
+                && let Some(waiter) = self.pop_next_live_waiter()
             {
                 waiter.notify_one();
                 return (false, need_pli);
             }
+        } else if has_pending
+            && !watchdog_expired
+            && let Some(waiter) = self.pop_next_live_waiter()
+        {
+            waiter.notify_one();
+            return (false, need_pli);
         } else if !has_pending {
             self.wakeup_armed = false;
             self.wakeup_armed_at = None;
@@ -435,6 +501,16 @@ impl MediaFrameInbox {
         }
 
         let entry_count = entries.len().min(u16::MAX as usize);
+        let batch_seq: u16 = if entry_count > 0 {
+            self.next_media_batch_seq = if self.next_media_batch_seq == u16::MAX {
+                1
+            } else {
+                self.next_media_batch_seq + 1
+            };
+            self.next_media_batch_seq
+        } else {
+            0
+        };
         let payload_bytes: usize = entries
             .iter()
             .take(entry_count)
@@ -467,7 +543,7 @@ impl MediaFrameInbox {
             out.extend_from_slice(&e.motion_count.to_be_bytes());
             let r_count = e.rects.len().min(u16::MAX as usize) as u16;
             out.extend_from_slice(&r_count.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&batch_seq.to_be_bytes());
 
             for r in e.rects.into_iter().take(r_count as usize) {
                 out.extend_from_slice(&r.x.to_be_bytes());
@@ -507,6 +583,8 @@ struct ControllerAppState {
     drop_mode: tokio::sync::watch::Sender<file_drop::Mode>,
     session_epoch: AtomicU64,
     pointer_seq: AtomicU32,
+    scroll_seq: AtomicU32,
+    peer_supports_fast_scroll: Arc<AtomicBool>,
     close_to_taskbar: AtomicBool,
     explicit_quit: AtomicBool,
     shutting_down: AtomicBool,
@@ -1073,6 +1151,8 @@ impl ControllerAppState {
             drop_mode: tokio::sync::watch::Sender::new(file_drop::Mode::Disabled),
             session_epoch: AtomicU64::new(0),
             pointer_seq: AtomicU32::new(1),
+            scroll_seq: AtomicU32::new(1),
+            peer_supports_fast_scroll: Arc::new(AtomicBool::new(false)),
             close_to_taskbar: AtomicBool::new(saved.close_to_taskbar),
             explicit_quit: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -1553,11 +1633,51 @@ async fn refresh_hosted_agent_ticket(
 }
 
 #[tauri::command]
+async fn get_windows_host_access() -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let access = tokio::task::spawn_blocking(zerotwo_agent::windows_host::host_access)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(serde_json::json!(access))
+    }
+    #[cfg(not(windows))]
+    Ok(serde_json::Value::Null)
+}
+
+#[tauri::command]
+async fn restart_as_admin(
+    app: AppHandle,
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(zerotwo_agent::windows_host::request_admin_restart)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?;
+        initiate_graceful_app_exit(app, state.inner().clone());
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("管理员重启仅适用于 Windows".into())
+    }
+}
+
+#[tauri::command]
 async fn set_agent_autostart(
     state: State<'_, Arc<ControllerAppState>>,
     enabled: bool,
+    admin: Option<bool>,
 ) -> Result<bool, String> {
-    let updated = set_autostart_enabled(enabled).map_err(|e| format!("{e:#}"))?;
+    let updated =
+        tokio::task::spawn_blocking(move || set_login_mode(enabled, admin.unwrap_or(false)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?;
     if let Some(st) = state.hosted_agent_status.lock().as_mut() {
         st.autostart_enabled = updated;
     }
@@ -1714,6 +1834,11 @@ fn spawn_gui_session_workers(
         .media_inbox
         .lock()
         .reset_for_connection(session_conn_id);
+    if reset_clipboard_baseline {
+        state
+            .peer_supports_fast_scroll
+            .store(false, Ordering::Release);
+    }
 
     let inbox_for_dgram = state.media_inbox.clone();
     let dgram_sess = session.clone();
@@ -1786,7 +1911,7 @@ fn spawn_gui_session_workers(
                         y: 0,
                         w: frame.width,
                         h: frame.height,
-                        data: frame.data,
+                        data: frame.data.into(),
                     }],
                     cursor_shape: None,
                 };
@@ -1808,26 +1933,31 @@ fn spawn_gui_session_workers(
         }
     });
 
-    // Worker 1B: High-FPS Zero-Drop QUIC Unidirectional Stream (`ZTM2`) Dirty-Rect & H.264 Receiver
+    // Worker 1B: High-FPS Zero-Drop QUIC Unidirectional Stream (`ZTM2` & persistent GOP `ZTG1`) Receiver
     let inbox_for_uni = state.media_inbox.clone();
     let uni_sess = session.clone();
     let uni_app = app.clone();
+    let uni_fast_scroll_flag = state.peer_supports_fast_scroll.clone();
     let uni_media_task = tokio::spawn(async move {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<UniMediaFrame>(16);
-        let reader_sem = Arc::new(tokio::sync::Semaphore::new(12));
+        let reader_sem = Arc::new(tokio::sync::Semaphore::new(24));
         let accept_sess = uni_sess.clone();
         let _accept_guard = AbortOnDrop(tokio::spawn(async move {
-            while let Ok(mut recv) = accept_sess.accept_uni_stream().await {
+            while let Ok(recv) = accept_sess.accept_uni_stream().await {
                 let Ok(permit) = reader_sem.clone().acquire_owned().await else {
                     break;
                 };
                 let tx_frame = tx.clone();
+                let peer_fast_scroll = uni_fast_scroll_flag.clone();
                 tokio::spawn(async move {
-                    if let Ok(raw) = recv.read_to_end(MAX_FRAME_SIZE).await
-                        && let Ok(parsed) = UniMediaFrame::decode(&raw)
-                    {
-                        let _ = tx_frame.send(parsed).await;
-                    }
+                    let _ = drain_uni_media_stream(recv, |kind, parsed| {
+                        if kind == UniMediaStreamKind::PersistentGop {
+                            peer_fast_scroll.store(true, Ordering::Release);
+                        }
+                        let tx_f = tx_frame.clone();
+                        async move { tx_f.send(parsed).await.is_ok() }
+                    })
+                    .await;
                     drop(permit);
                 });
             }
@@ -1865,10 +1995,11 @@ fn spawn_gui_session_workers(
                 reorder_deadline = None;
                 rx.recv().await
             } else {
-                // Request recovery on a fixed deadline so cursor updates cannot
-                // starve a missing desktop frame. Keep accepting late references.
+                // Request recovery on an RTT-adaptive deadline `(1.5 * rtt + 25ms).clamp(40ms, 350ms)`
+                // so cursor updates cannot starve a missing desktop frame while avoiding spurious PLIs on WAN.
+                let reorder_budget = compute_reorder_deadline_duration(uni_sess.rtt());
                 let deadline = *reorder_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(40));
+                    .get_or_insert_with(|| tokio::time::Instant::now() + reorder_budget);
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(item) => item,
                     Err(_) => {
@@ -1919,7 +2050,10 @@ fn spawn_gui_session_workers(
                     reorder_deadline = if reorder_buf.is_empty() {
                         None
                     } else {
-                        Some(tokio::time::Instant::now() + Duration::from_millis(40))
+                        Some(
+                            tokio::time::Instant::now()
+                                + compute_reorder_deadline_duration(uni_sess.rtt()),
+                        )
                     };
                 } else {
                     break;
@@ -1936,6 +2070,7 @@ fn spawn_gui_session_workers(
     let poll_app = app.clone();
     let event_poll_task = tokio::spawn(async move {
         let mut since_seq = 0u64;
+        let mut warned = false;
         let mut consecutive_failures = 0u8;
         let mut active_event_boost_ticks: u8 = 0;
 
@@ -1994,9 +2129,19 @@ fn spawn_gui_session_workers(
                 ) => res,
             };
             match rpc_outcome {
-                Ok(Ok(RpcResponse::Events { latest_seq, events })) => {
+                Ok(Ok(RpcResponse::Events {
+                    latest_seq,
+                    events,
+                    higher_integrity_window,
+                })) => {
                     consecutive_failures = 0;
                     since_seq = latest_seq;
+                    if (higher_integrity_window || warned)
+                        && state_for_poll.is_current_active_connection(epoch, poll_conn_id)
+                    {
+                        warned = higher_integrity_window;
+                        let _ = poll_app.emit("zerotwo://input-restriction", warned);
+                    }
                     if !events.is_empty() {
                         active_event_boost_ticks = 10;
                         let _ =
@@ -2043,17 +2188,28 @@ fn spawn_gui_session_workers(
     let cb_app = app.clone();
     let clipboard_task = tokio::spawn(async move {
         let mut tick: u64 = 0;
+        let mut cached_local_cb: Option<(u64, Option<String>)> = None;
         loop {
             if cb_sess.is_closed() {
                 break;
             }
             if cb_state.clipboard_sync_enabled.load(Ordering::Acquire) {
-                let cb_read = cb_state.local_clipboard.clone();
-                let local_opt =
-                    tokio::task::spawn_blocking(move || read_local_os_clipboard(&cb_read))
-                        .await
-                        .ok()
-                        .flatten();
+                let cur_token = os_clipboard_change_token();
+                let local_opt = match (cur_token, &cached_local_cb) {
+                    (Some(tok), Some((prev_tok, prev_val))) if tok == *prev_tok => prev_val.clone(),
+                    _ => {
+                        let cb_read = cb_state.local_clipboard.clone();
+                        let val =
+                            tokio::task::spawn_blocking(move || read_local_os_clipboard(&cb_read))
+                                .await
+                                .ok()
+                                .flatten();
+                        if let Some(tok) = cur_token {
+                            cached_local_cb = Some((tok, val.clone()));
+                        }
+                        val
+                    }
+                };
 
                 // Poll remote clipboard only when inbound pull is allowed by the Controller Shield
                 let allow_pull = cb_state.allow_remote_clipboard_pull.load(Ordering::Acquire);
@@ -2129,6 +2285,7 @@ fn spawn_gui_session_workers(
                             })
                             .await
                             {
+                                cached_local_cb = None;
                                 let _ = cb_app.emit(
                                     "zerotwo://clipboard-synced",
                                     ClipboardSyncedPayload {
@@ -2496,6 +2653,7 @@ async fn connect_session(
                                         codec: LiveMediaCodec::Jpeg,
                                         prefer_uni_stream: true,
                                         hide_cursor: true,
+                                        supports_gop_stream: false,
                                     }),
                                 )
                                 .await;
@@ -2615,6 +2773,17 @@ fn send_fast_pointer(
         .map_err(|e| e.to_string())
 }
 
+fn check_input_reply(reply: RpcResponse) -> Result<(), String> {
+    match reply {
+        RpcResponse::MouseOk { .. } | RpcResponse::KeyboardOk => Ok(()),
+        RpcResponse::Error { code, .. } if code == "permission_denied" => {
+            Err("被控端未授予键鼠控制权限".into())
+        }
+        RpcResponse::Error { .. } => Err("被控端未能执行键鼠操作".into()),
+        _ => Err("被控端返回了异常的键鼠响应".into()),
+    }
+}
+
 #[tauri::command]
 async fn send_mouse_button(
     state: State<'_, Arc<ControllerAppState>>,
@@ -2650,14 +2819,14 @@ async fn send_mouse_button(
             monitor_id,
         }
     };
-    let _ = session
+    let reply = session
         .rpc(RpcRequest::MouseAction {
             command,
             source: ActionSource::HumanGui,
         })
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    check_input_reply(reply)
 }
 
 #[tauri::command]
@@ -2670,7 +2839,26 @@ async fn send_mouse_wheel(
     delta_y: i32,
 ) -> Result<(), String> {
     let session = state.current_session()?;
-    let _ = session
+    let can_fast_scroll = state.peer_supports_fast_scroll.load(Ordering::Acquire);
+    if can_fast_scroll
+        && let (Ok(dx), Ok(dy)) = (i16::try_from(delta_x), i16::try_from(delta_y))
+    {
+        let seq = state.scroll_seq.fetch_add(1, Ordering::Relaxed);
+        if session
+            .send_fast_scroll(FastScrollDatagram {
+                seq,
+                monitor_id: monitor_id.unwrap_or(0),
+                logical_x,
+                logical_y,
+                delta_x: dx,
+                delta_y: dy,
+            })
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let reply = session
         .rpc(RpcRequest::MouseAction {
             command: MouseCommand::Scroll {
                 delta_x,
@@ -2684,7 +2872,7 @@ async fn send_mouse_wheel(
         })
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    check_input_reply(reply)
 }
 
 #[tauri::command]
@@ -2702,14 +2890,14 @@ async fn send_key_event(
     } else {
         KeyboardCommand::KeyTap { key }
     };
-    let _ = session
+    let reply = session
         .rpc(RpcRequest::KeyboardAction {
             command,
             source: ActionSource::HumanGui,
         })
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    check_input_reply(reply)
 }
 
 #[tauri::command]
@@ -2721,14 +2909,14 @@ async fn send_remote_hotkey(
         return Ok(());
     }
     let session = state.current_session()?;
-    let _ = session
+    let reply = session
         .rpc(RpcRequest::KeyboardAction {
             command: KeyboardCommand::Hotkey { keys },
             source: ActionSource::HumanGui,
         })
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    check_input_reply(reply)
 }
 
 #[tauri::command]
@@ -3325,6 +3513,14 @@ fn main() {
     init_platform_dpi_awareness();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if let Some(pid) = raw_args
+        .iter()
+        .find_map(|a| a.strip_prefix("--wait-for-apusdesk=")?.parse::<u32>().ok())
+        && zerotwo_agent::windows_host::wait_for_previous(pid).is_err()
+    {
+        return;
+    }
     let is_mcp_mode = raw_args.iter().any(|a| a == "mcp" || a == "--mcp-stdio");
 
     // Always emit logs to stderr so integrated `ZeroTwo mcp` keeps stdout 100% pure JSON-RPC!
@@ -3399,6 +3595,8 @@ fn main() {
             regenerate_hosted_agent_token,
             refresh_hosted_agent_ticket,
             set_agent_autostart,
+            get_windows_host_access,
+            restart_as_admin,
             get_virtual_mesh_settings,
             set_virtual_mesh_settings,
             test_virtual_mesh_broker,
@@ -3508,12 +3706,6 @@ fn main() {
                     .window_restore_complete
                     .store(true, Ordering::Release);
             });
-
-            // Upgrade any legacy Windows `--background` HKCU Run entry to `--minimized`
-            #[cfg(target_os = "windows")]
-            if is_autostart_enabled() {
-                let _ = set_autostart_enabled(true);
-            }
 
             *st.app_handle.lock() = Some(app.handle().clone());
             st.spawn_client_endpoint_prewarmer();
@@ -3711,6 +3903,36 @@ mod tests {
         let next = UniMediaFrame::cursor_only(2, RemoteCursorShape::Default);
         let (wake, _) = inbox.lock().push_for_conn(Some(2), next, 9);
         assert!(wake);
+        let _ = MediaFrameInbox::pull(&inbox).await;
+
+        // Dual-concurrent pipelined `pull_media_frames` readers park together without returning
+        // empty prematurely, receiving consecutive frames back-to-back with zero wakeup gap.
+        let (b1, b2, ()) = tokio::join!(
+            biased;
+            MediaFrameInbox::pull(&inbox),
+            MediaFrameInbox::pull(&inbox),
+            async {
+                assert_eq!(
+                    inbox.lock().push_for_conn(
+                        Some(2),
+                        UniMediaFrame::cursor_only(3, RemoteCursorShape::Pointer),
+                        11
+                    ),
+                    (false, false)
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    inbox.lock().push_for_conn(
+                        Some(2),
+                        UniMediaFrame::cursor_only(4, RemoteCursorShape::Text),
+                        11
+                    ),
+                    (false, false)
+                );
+            }
+        );
+        assert_eq!(b1[11], RemoteCursorShape::Pointer.to_wire_byte());
+        assert_eq!(b2[11], RemoteCursorShape::Text.to_wire_byte());
     }
 
     #[tokio::test]
@@ -3917,7 +4139,7 @@ mod tests {
                     y: 32,
                     w: 64,
                     h: 64,
-                    data: vec![0xAA; 16],
+                    data: vec![0xAA; 16].into(),
                 }],
                 cursor_shape: None,
             },
@@ -3943,14 +4165,14 @@ mod tests {
                         y: 0,
                         w: 128,
                         h: 128,
-                        data: vec![0xBB; 20],
+                        data: vec![0xBB; 20].into(),
                     },
                     MediaRect {
                         x: 800,
                         y: 600,
                         w: 32,
                         h: 32,
-                        data: vec![0xCC; 8],
+                        data: vec![0xCC; 8].into(),
                     },
                 ],
                 cursor_shape: None,
@@ -3973,7 +4195,7 @@ mod tests {
                     y: 600,
                     w: 32,
                     h: 32,
-                    data: vec![0xDD; 12],
+                    data: vec![0xDD; 12].into(),
                 }],
                 cursor_shape: None,
             },
@@ -4018,7 +4240,7 @@ mod tests {
                     y: 0,
                     w: 1280,
                     h: 720,
-                    data: vec![0, 0, 0, 1, 0x65],
+                    data: vec![0, 0, 0, 1, 0x65].into(),
                 }],
                 cursor_shape: None,
             },
@@ -4043,7 +4265,7 @@ mod tests {
                         y: 0,
                         w: 1280,
                         h: 720,
-                        data: vec![0, 0, 0, 1, 0x41],
+                        data: vec![0, 0, 0, 1, 0x41].into(),
                     }],
                     cursor_shape: None,
                 },
@@ -4071,7 +4293,7 @@ mod tests {
                 y: 0,
                 w: 64,
                 h: 64,
-                data: vec![0x55; 8],
+                data: vec![0x55; 8].into(),
             }],
             cursor_shape: None,
         };
@@ -4120,10 +4342,11 @@ mod tests {
         assert_eq!(p2p_roaming_retry_delay(4), Duration::from_secs(90));
         assert_eq!(p2p_roaming_retry_delay(99), Duration::from_secs(90));
 
-        // External VirtualOverlay (Tailscale/ZeroTier/EasyTier) only probes when RTT > 45ms (e.g. DERP relay)
-        assert!(!should_attempt_p2p_roaming_probe(
+        // All external VirtualOverlay sessions probe background upgrade to native Direct UDP P2P
+        // regardless of whether current RTT is below 40ms.
+        assert!(should_attempt_p2p_roaming_probe(
             true,
-            Duration::from_millis(45)
+            Duration::from_millis(12)
         ));
         assert!(should_attempt_p2p_roaming_probe(
             true,
@@ -4134,6 +4357,20 @@ mod tests {
             false,
             Duration::from_millis(120)
         ));
+
+        // Adaptive reorder deadline `(1.5 * rtt + 25ms).clamp(40ms, 350ms)`
+        assert_eq!(
+            compute_reorder_deadline_duration(Duration::from_millis(2)),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            compute_reorder_deadline_duration(Duration::from_millis(100)),
+            Duration::from_millis(175)
+        );
+        assert_eq!(
+            compute_reorder_deadline_duration(Duration::from_millis(300)),
+            Duration::from_millis(350)
+        );
     }
 
     #[test]
@@ -4200,7 +4437,7 @@ mod tests {
                     y: 0,
                     w: 1280,
                     h: 720,
-                    data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                    data: vec![0xFF, 0xD8, 0xFF, 0xD9].into(),
                 }],
                 // Even if an older in-flight keyframe had stale Default cursor, seq=3 cursor-only wins!
                 cursor_shape: Some(RemoteCursorShape::Default),
@@ -4214,6 +4451,62 @@ mod tests {
         assert_eq!(u16::from_be_bytes(batch2[8..10].try_into().unwrap()), 1);
         assert_eq!(batch2[10], ZTFB_FLAG_HAS_CURSOR);
         assert_eq!(batch2[11], RemoteCursorShape::ResizeNWSE.to_wire_byte());
+        // First non-empty media batch carries batch_seq = 1 (0-entry cursor drain did not consume a slot)
+        assert_eq!(u16::from_be_bytes(batch2[26..28].try_into().unwrap()), 1);
+
+        // Consecutive media drains increment batch_seq monotonically and wrap `u16::MAX -> 1`
+        inbox.next_media_batch_seq = u16::MAX - 1;
+        let _ = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame {
+                frame_id: 2,
+                codec: LiveMediaCodec::H264AnnexB,
+                keyframe: false,
+                stationary_sharpen: false,
+                width: 1280,
+                height: 720,
+                rects: vec![MediaRect {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 720,
+                    data: vec![0, 0, 0, 1, 0x41].into(),
+                }],
+                cursor_shape: None,
+            },
+            16,
+        );
+        let batch_max = inbox.drain_packed_binary();
+        assert_eq!(
+            u16::from_be_bytes(batch_max[26..28].try_into().unwrap()),
+            u16::MAX
+        );
+
+        let _ = inbox.push_for_conn(
+            Some(77),
+            UniMediaFrame {
+                frame_id: 3,
+                codec: LiveMediaCodec::H264AnnexB,
+                keyframe: false,
+                stationary_sharpen: false,
+                width: 1280,
+                height: 720,
+                rects: vec![MediaRect {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 720,
+                    data: vec![0, 0, 0, 1, 0x41].into(),
+                }],
+                cursor_shape: None,
+            },
+            16,
+        );
+        let batch_wrapped = inbox.drain_packed_binary();
+        assert_eq!(
+            u16::from_be_bytes(batch_wrapped[26..28].try_into().unwrap()),
+            1
+        );
     }
 
     #[test]

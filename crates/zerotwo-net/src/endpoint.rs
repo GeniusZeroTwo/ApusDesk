@@ -13,8 +13,8 @@ use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig, TokioRuntime};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zerotwo_proto::{
     CandidateAddr, CandidateKind, ConnectionTicket, EncryptedRendezvousEnvelope,
-    FastPointerDatagram, RendezvousMessage, RpcRequest, RpcResponse, SystemInfo, now_unix_ms,
-    read_frame, write_frame,
+    FastPointerDatagram, FastScrollDatagram, RendezvousMessage, RpcRequest, RpcResponse,
+    SystemInfo, now_unix_ms, read_frame, write_frame,
 };
 
 use crate::overlay::{
@@ -656,26 +656,51 @@ impl ZeroTwoEndpoint {
             issued_at_unix_ms: now_unix_ms(),
         };
 
+        let mut excluded_overlay_addrs = vec![current_remote];
+        if let Some(sys) = relay_session.initial_system_info() {
+            for v in &sys.virtual_ips {
+                let norm = normalize_socket_addr(v.addr);
+                if !excluded_overlay_addrs.contains(&norm) {
+                    excluded_overlay_addrs.push(norm);
+                }
+            }
+        }
+
         let direct_sess = self
             .connect_ticket_internal(
                 &upgrade_ticket,
                 client_name,
                 Duration::from_millis(2800),
                 true,
+                &excluded_overlay_addrs,
             )
             .await
             .ok()?;
 
-        // When upgrading from an external VirtualOverlay (e.g. Tailscale DERP / ZeroTier Planet),
-        // measure clean steady-state 1-RTT via `Ping` (avoiding `Authenticate` monitor-enumeration
-        // EWMA skew) and require meaningful RTT improvement (`+5ms` and `< 88%` of overlay RTT)!
+        if excluded_overlay_addrs.contains(&direct_sess.remote_addr())
+            || direct_sess.is_external_virtual_overlay()
+        {
+            direct_sess.close("same_overlay_endpoint");
+            return None;
+        }
+
+        // When upgrading from an external VirtualOverlay (Tailscale / ZeroTier / EasyTier / WireGuard),
+        // measure clean steady-state 1-RTT via `Ping`. Even low-RTT (<40ms) VirtualOverlay TUN paths
+        // benefit from upgrading to native Direct UDP P2P (eliminating userspace TUN double-encryption
+        // and 1200B MTU clamping) as long as native UDP is not noticeably slower; high-RTT (>40ms)
+        // overlay relays require a clear RTT gain (`<=40ms`, or `+5ms` and `<88%` of overlay RTT).
         let (overlay_rtt, direct_rtt) = tokio::join!(
             relay_session.sample_clean_rtt(),
             direct_sess.sample_clean_rtt(),
         );
-        let meaningful_gain = direct_rtt.saturating_add(Duration::from_millis(5)) < overlay_rtt
-            && direct_rtt.as_micros().saturating_mul(100)
-                < overlay_rtt.as_micros().saturating_mul(88);
+        let meaningful_gain = if overlay_rtt <= Duration::from_millis(40) {
+            direct_rtt <= overlay_rtt.saturating_add(Duration::from_millis(4))
+        } else {
+            direct_rtt <= Duration::from_millis(40)
+                || (direct_rtt.saturating_add(Duration::from_millis(5)) < overlay_rtt
+                    && direct_rtt.as_micros().saturating_mul(100)
+                        < overlay_rtt.as_micros().saturating_mul(88))
+        };
         if !meaningful_gain {
             direct_sess.close("no_rtt_improvement");
             return None;
@@ -685,17 +710,14 @@ impl ZeroTwoEndpoint {
     }
 
     /// Upgrade `session` in-band to physical Direct UDP P2P whenever `session` landed on
-    /// a high-RTT (`> 40ms`) external `VirtualOverlay` (e.g. Tailscale DERP / ZeroTier Planet).
+    /// an external `VirtualOverlay` (regardless of whether current RTT is below or above `40ms`).
     pub async fn maybe_upgrade_session_to_direct_p2p(
         &self,
         session: ZeroTwoClientSession,
         pairing_token: &str,
         client_name: &str,
     ) -> ZeroTwoClientSession {
-        let should_upgrade = session.is_external_virtual_overlay()
-            && session.rtt() > Duration::from_millis(40)
-            && session.sample_clean_rtt().await > Duration::from_millis(40);
-        if !should_upgrade {
+        if !session.is_external_virtual_overlay() {
             return session;
         }
         let local_direct_cands = self
@@ -861,7 +883,7 @@ impl ZeroTwoEndpoint {
         let rem_timeout = deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .max(Duration::from_millis(250));
-        self.connect_ticket_internal(&merged_ticket, client_name, rem_timeout, true)
+        self.connect_ticket_internal(&merged_ticket, client_name, rem_timeout, true, &[])
             .await
     }
 
@@ -1119,7 +1141,7 @@ impl ZeroTwoEndpoint {
         client_name: &str,
         timeout: Duration,
     ) -> Result<ZeroTwoClientSession> {
-        self.connect_ticket_internal(ticket, client_name, timeout, false)
+        self.connect_ticket_internal(ticket, client_name, timeout, false, &[])
             .await
     }
 
@@ -1129,6 +1151,7 @@ impl ZeroTwoEndpoint {
         client_name: &str,
         timeout: Duration,
         force_public_spray: bool,
+        extra_excluded_addrs: &[SocketAddr],
     ) -> Result<ZeroTwoClientSession> {
         let dial_started_ms = now_unix_ms();
         let candidates = ticket.sorted_candidates();
@@ -1245,10 +1268,16 @@ impl ZeroTwoEndpoint {
             None
         });
 
-        let exact_addrs: Vec<SocketAddr> = compatible
+        let mut exact_addrs: Vec<SocketAddr> = compatible
             .iter()
             .map(|c| normalize_socket_addr(c.addr))
             .collect();
+        for &ex in extra_excluded_addrs {
+            let norm = normalize_socket_addr(ex);
+            if !exact_addrs.contains(&norm) {
+                exact_addrs.push(norm);
+            }
+        }
         let reflexive_watch_ips: Vec<IpAddr> = compatible
             .iter()
             .filter(|c| !matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
@@ -1580,6 +1609,13 @@ impl ZeroTwoClientSession {
         self.connection
             .send_datagram(ptr.encode())
             .context("failed sending QUIC pointer datagram")
+    }
+
+    /// Send an unreliable ultra-low-latency 0-RTT trackpad / mouse wheel event over a QUIC Datagram.
+    pub fn send_fast_scroll(&self, scroll: FastScrollDatagram) -> Result<()> {
+        self.connection
+            .send_datagram(scroll.encode())
+            .context("failed sending QUIC scroll datagram")
     }
 
     /// Receive the next incoming QUIC Datagram (e.g. chunked live desktop media frame).

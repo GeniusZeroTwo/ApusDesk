@@ -200,14 +200,15 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
     match profile {
         TransportPathProfile::VirtualOverlay => {
             // Disable >1200B PMTUD probes so packets never fragment across 1280-byte TUN interfaces
-            // (Tailscale / WireGuard / EasyTier / ZeroTier), and cap windows to prevent DERP bufferbloat.
+            // (Tailscale / WireGuard / EasyTier / ZeroTier), while providing 2 MiB / 4 MiB flow-control
+            // windows so high-BDP cross-region H.264/JPEG streams never stall on window exhaustion.
             transport.mtu_discovery_config(None);
-            transport.stream_receive_window((384 * 1024u32).into());
-            transport.receive_window((768 * 1024u32).into());
-            transport.send_window(768 * 1024);
-            bbr.initial_window(48 * 1024);
-            transport.datagram_receive_buffer_size(Some(512 * 1024));
-            transport.datagram_send_buffer_size(512 * 1024);
+            transport.stream_receive_window((2 * 1024 * 1024u32).into());
+            transport.receive_window((4 * 1024 * 1024u32).into());
+            transport.send_window(4 * 1024 * 1024);
+            bbr.initial_window(128 * 1024);
+            transport.datagram_receive_buffer_size(Some(1024 * 1024));
+            transport.datagram_send_buffer_size(1024 * 1024);
             transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
         }
         TransportPathProfile::DirectPhysical => {
@@ -219,7 +220,7 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
             transport.stream_receive_window((4 * 1024 * 1024u32).into());
             transport.receive_window((16 * 1024 * 1024u32).into());
             transport.send_window(16 * 1024 * 1024);
-            bbr.initial_window(96 * 1024);
+            bbr.initial_window(256 * 1024);
             transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
             transport.datagram_send_buffer_size(4 * 1024 * 1024);
             transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));

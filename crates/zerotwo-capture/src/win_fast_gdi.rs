@@ -6,7 +6,7 @@
 
 use parking_lot::Mutex;
 
-const MAX_POOLED_RGBA_BUFFERS: usize = 4;
+const MAX_POOLED_RGBA_BUFFERS: usize = 8;
 const MAX_POOLED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 static RGBA_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());

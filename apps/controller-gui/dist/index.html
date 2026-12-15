@@ -37,7 +37,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <div id="app-version-label" class="nav-version-tag">v0.7.9</div>
+        <div id="app-version-label" class="nav-version-tag">v0.8.0</div>
       </div>
     </nav>
 
@@ -229,6 +229,13 @@
             </select>
           </div>
 
+          <div id="windows-access-row" class="form-row hidden">
+            <div>
+              <div class="form-title">Windows 运行权限 · <span id="windows-access-level"></span></div>
+              <div id="windows-access-note" class="form-desc"></div>
+            </div>
+            <button type="button" class="icon-btn" id="restart-admin-btn">以管理员身份重启</button>
+          </div>
           <div class="form-row">
             <div>
               <div class="form-title">开机最小化自启</div>
@@ -236,6 +243,17 @@
             </div>
             <label class="switch">
               <input type="checkbox" id="self-autostart-check" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="admin-login-row" class="form-row hidden">
+            <div>
+              <div class="form-title">登录时以管理员身份启动</div>
+              <div class="form-desc" id="admin-login-note"></div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="admin-login-check" aria-label="登录时以管理员身份启动" disabled />
               <span class="slider"></span>
             </label>
           </div>
@@ -696,6 +714,9 @@
       </div>
     </div>
 
+    <div id="input-warning" class="hidden" role="status">
+      远端窗口权限较高，键鼠可能受限。请在被控电脑切换到普通窗口，或以管理员身份重启 ApusDesk。
+    </div>
     <div id="file-drop-hint" class="hidden"></div>
     <div id="file-drag-tray" class="hidden">
       <button id="file-drag-ready" class="hud-btn"></button>

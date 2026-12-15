@@ -10,6 +10,8 @@ pub enum LiveFrame {
     Rgba(Arc<RgbaImage>),
     #[cfg(windows)]
     Nv12(Arc<super::GpuFrame>),
+    #[cfg(target_os = "macos")]
+    MacNv12(Arc<super::MacNv12Frame>),
 }
 
 impl LiveFrame {
@@ -18,6 +20,8 @@ impl LiveFrame {
             Self::Rgba(image) => image.dimensions(),
             #[cfg(windows)]
             Self::Nv12(frame) => frame.size,
+            #[cfg(target_os = "macos")]
+            Self::MacNv12(frame) => frame.size,
         }
     }
 
@@ -26,6 +30,8 @@ impl LiveFrame {
             Self::Rgba(image) => Some(image),
             #[cfg(windows)]
             Self::Nv12(_) => None,
+            #[cfg(target_os = "macos")]
+            Self::MacNv12(_) => None,
         }
     }
 
@@ -38,17 +44,37 @@ impl LiveFrame {
             (Self::Rgba(a), Self::Rgba(b)) => Arc::ptr_eq(a, b),
             #[cfg(windows)]
             (Self::Nv12(a), Self::Nv12(b)) => Arc::ptr_eq(a, b),
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            (Self::MacNv12(a), Self::MacNv12(b)) => a.seq == b.seq || Arc::ptr_eq(a, b),
+            #[cfg(any(windows, target_os = "macos"))]
             _ => false,
         }
     }
 
-    pub fn recycle(self) {
-        if let Self::Rgba(image) = self
-            && let Ok(image) = Arc::try_unwrap(image)
-        {
-            super::win_fast_gdi::recycle_rgba_buffer(image.into_raw());
+    /// Lightweight token (`ptr_or_seq, width, height, is_gpu`) allowing `apus-cap` and `apus-enc`
+    /// to detect identical consecutive frames and dimension transitions WITHOUT holding onto old
+    /// `IOSurface` / D3D11 GPU pool surfaces (preventing `SCStream` `queueDepth = 3` starvation!).
+    pub fn frame_token(&self) -> (usize, u32, u32, bool) {
+        let (w, h) = self.dimensions();
+        match self {
+            Self::Rgba(img) => (Arc::as_ptr(img) as usize, w, h, false),
+            #[cfg(windows)]
+            Self::Nv12(gpu) => (Arc::as_ptr(gpu) as usize, w, h, true),
+            #[cfg(target_os = "macos")]
+            Self::MacNv12(gpu) => (gpu.seq as usize, w, h, true),
         }
+    }
+
+    pub fn recycle(self) {
+        if let Self::Rgba(image) = self {
+            recycle_arc_rgba(image);
+        }
+    }
+}
+
+pub(crate) fn recycle_arc_rgba(image: Arc<RgbaImage>) {
+    if let Ok(image) = Arc::try_unwrap(image) {
+        super::win_fast_gdi::recycle_rgba_buffer(image.into_raw());
     }
 }
 
@@ -65,6 +91,12 @@ pub struct LiveCapture {
     wgc_retry: Option<Instant>,
     #[cfg(windows)]
     wgc_target: Option<Option<u32>>,
+    #[cfg(target_os = "macos")]
+    sck: Option<super::mac_sck::Capture>,
+    #[cfg(target_os = "macos")]
+    sck_retry: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    sck_target: Option<Option<u32>>,
     pub backend: &'static str,
     pub fallback: Option<String>,
     source: Arc<dyn ScreenCapturer>,
@@ -85,6 +117,12 @@ impl LiveCapture {
             wgc_retry: None,
             #[cfg(windows)]
             wgc_target: None,
+            #[cfg(target_os = "macos")]
+            sck: None,
+            #[cfg(target_os = "macos")]
+            sck_retry: None,
+            #[cfg(target_os = "macos")]
+            sck_target: None,
             backend: "snapshot",
             fallback: None,
             source,
@@ -126,7 +164,9 @@ impl LiveCapture {
                 let result = (|| {
                     if self.wgc.is_none() {
                         self.stream = None;
-                        self.last = None;
+                        if let Some(old) = self.last.take() {
+                            recycle_arc_rgba(old);
+                        }
                         self.settings = None;
                         self.wgc = Some(super::win_wgc::Capture::open(monitor_id)?);
                     }
@@ -150,7 +190,46 @@ impl LiveCapture {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            let target = (video && allow_gpu && self.source.supports_sck_gpu()).then_some(monitor_id);
+            if target != self.sck_target {
+                self.sck_target = target;
+                self.sck_retry = None;
+                self.sck = None;
+                self.fallback = None;
+            }
+            if target.is_some() && self.sck_retry.is_none_or(|at| Instant::now() >= at) {
+                let result = (|| {
+                    if self.sck.is_none() {
+                        self.stream = None;
+                        if let Some(old) = self.last.take() {
+                            recycle_arc_rgba(old);
+                        }
+                        self.settings = None;
+                        self.sck = Some(super::mac_sck::Capture::open(
+                            monitor_id,
+                            fps,
+                            effective_max,
+                        )?);
+                    }
+                    let capture = self.sck.as_mut().unwrap();
+                    let frame = capture.next(fps, effective_max)?;
+                    self.backend = "ScreenCaptureKit (NV12)";
+                    self.fallback = None;
+                    Ok::<_, anyhow::Error>(frame)
+                })();
+                match result {
+                    Ok(frame) => return Ok(frame),
+                    Err(e) => {
+                        self.sck = None;
+                        self.sck_retry = Some(Instant::now() + Duration::from_secs(10));
+                        self.fallback = Some(format!("SCStream NV12: {e:#}"));
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = allow_gpu;
         let image = self.capture(
             monitor_id,
@@ -187,7 +266,9 @@ impl LiveCapture {
         let settings = (monitor_id, fps, requested_max, snapshot_only);
         if self.settings != Some(settings) || self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.stream = None;
-            self.last = None;
+            if let Some(old) = self.last.take() {
+                recycle_arc_rgba(old);
+            }
             self.settings = Some(settings);
             self.retry_at = None;
             if !snapshot_only {
@@ -215,7 +296,9 @@ impl LiveCapture {
                 }
                 Err(_) => {
                     self.stream = None;
-                    self.last = None;
+                    if let Some(old) = self.last.take() {
+                        recycle_arc_rgba(old);
+                    }
                     self.retry_at = Some(Instant::now() + Duration::from_secs(10));
                 }
             }
@@ -227,7 +310,8 @@ impl LiveCapture {
         };
         let image = Arc::new(CaptureService::resize_raw(raw, effective_max, false, even));
         if watchdog && let Some(last) = self.last.as_ref() {
-            if last == &image {
+            if super::rgba_frames_equal_fast(last, &image) {
+                recycle_arc_rgba(image);
                 self.last_update = Instant::now();
                 return Ok(last.clone());
             }
@@ -235,15 +319,27 @@ impl LiveCapture {
             // the receiver. If a snapshot proves it missed a change, resume
             // normal-rate polling immediately instead of staying at 0.5 fps.
             self.stream = None;
-            self.last = None;
+            if let Some(old) = self.last.take() {
+                recycle_arc_rgba(old);
+            }
             self.retry_at = Some(Instant::now() + Duration::from_secs(10));
         }
         if self.stream.is_some() {
-            self.last = Some(image.clone());
+            if let Some(old) = self.last.replace(image.clone()) {
+                recycle_arc_rgba(old);
+            }
             self.last_size = (effective_max, even);
             self.last_update = Instant::now();
         }
         Ok(image)
+    }
+}
+
+impl Drop for LiveCapture {
+    fn drop(&mut self) {
+        if let Some(old) = self.last.take() {
+            recycle_arc_rgba(old);
+        }
     }
 }
 
