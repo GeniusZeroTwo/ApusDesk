@@ -193,7 +193,9 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
     // WAN / external overlay paths; overwritten by real measured RTT on the first Initial ACK).
     transport.initial_rtt(std::time::Duration::from_millis(100));
 
-    let mut cubic = quinn::congestion::CubicConfig::default();
+    // Estimate delivery rate and propagation delay instead of reducing the
+    // window on every new loss event (common on wireless desktop links).
+    let mut bbr = quinn::congestion::BbrConfig::default();
 
     match profile {
         TransportPathProfile::VirtualOverlay => {
@@ -203,7 +205,7 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
             transport.stream_receive_window((384 * 1024u32).into());
             transport.receive_window((768 * 1024u32).into());
             transport.send_window(768 * 1024);
-            cubic.initial_window(48 * 1024);
+            bbr.initial_window(48 * 1024);
             transport.datagram_receive_buffer_size(Some(512 * 1024));
             transport.datagram_send_buffer_size(512 * 1024);
             transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
@@ -217,14 +219,14 @@ pub fn build_transport_config_for_profile(profile: TransportPathProfile) -> quin
             transport.stream_receive_window((4 * 1024 * 1024u32).into());
             transport.receive_window((16 * 1024 * 1024u32).into());
             transport.send_window(16 * 1024 * 1024);
-            cubic.initial_window(96 * 1024);
+            bbr.initial_window(96 * 1024);
             transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
             transport.datagram_send_buffer_size(4 * 1024 * 1024);
             transport.keep_alive_interval(Some(std::time::Duration::from_secs(3)));
         }
     }
 
-    transport.congestion_controller_factory(Arc::new(cubic));
+    transport.congestion_controller_factory(Arc::new(bbr));
     if let Ok(idle) = std::time::Duration::from_secs(12).try_into() {
         transport.max_idle_timeout(Some(idle));
     }

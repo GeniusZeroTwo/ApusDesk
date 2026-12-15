@@ -16,9 +16,14 @@ jpeg-encoder.workspace = true
 rayon.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+libloading = "0.8"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }

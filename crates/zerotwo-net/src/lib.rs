@@ -6,6 +6,8 @@ pub mod lan_discovery;
 pub mod overlay;
 pub mod portmap;
 pub mod punch_socket;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod qos;
 pub mod rendezvous;
 pub mod stun;
 pub mod tls;

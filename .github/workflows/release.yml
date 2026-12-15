@@ -61,8 +61,8 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run protocol, networking & control unit tests on Windows
-        run: cargo test -p zerotwo-proto -p zerotwo-net -p zerotwo-control
+      - name: Run protocol, networking, capture & control unit tests on Windows
+        run: cargo test -p zerotwo-proto -p zerotwo-net -p zerotwo-capture -p zerotwo-control
 
       - name: Build & package unified Windows ApusDesk.exe
         shell: pwsh

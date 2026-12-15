@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod h264_macos;
+#[cfg(any(windows, test))]
+mod h264_windows;
 mod live;
 pub use live::{DesktopStream, LiveCapture};
 #[cfg(target_os = "windows")]
@@ -619,7 +621,7 @@ impl CaptureService {
         )
     }
 
-    /// Capture, hardware-encode (H.264 Annex-B via `VideoToolbox` when available, with automatic
+    /// Capture, hardware-encode (H.264 Annex-B via VideoToolbox or Media Foundation, with automatic
     /// graceful fallback to pure-Rust JPEG on platforms without hardware H.264), and fragment a
     /// live 60fps desktop frame into MTU-safe QUIC Datagrams without touching the AI DPI cache.
     #[allow(clippy::too_many_arguments)]
@@ -674,7 +676,7 @@ impl CaptureService {
         );
         let (img_w, img_h) = resized_rgba.dimensions();
 
-        if want_hw_h264 {
+        if want_hw_h264 && (hw_encoder.is_some() || is_hardware_h264_available()) {
             if hw_encoder.is_none()
                 && let Ok(enc) = create_hardware_h264_encoder()
             {
@@ -724,15 +726,23 @@ pub trait HardwareVideoEncoder: Send + Sync + 'static {
     fn force_keyframe(&self);
     fn set_max_bitrate_bps(&mut self, _max_bps: Option<u32>) {}
     fn encode_rgba_frame(&mut self, rgba: &RgbaImage) -> Result<(bool, Vec<u8>)>;
+    fn encode_shared_frame(&mut self, rgba: &Arc<RgbaImage>) -> Result<(bool, Vec<u8>)> {
+        self.encode_rgba_frame(rgba)
+    }
 }
 
-/// Returns `true` if native hardware H.264 Annex-B encoding is supported on the current host OS.
+/// Whether to try native H.264 on this host. Actual driver support is negotiated
+/// at the requested dimensions; failed Windows sessions back off before retrying.
 pub fn is_hardware_h264_available() -> bool {
     #[cfg(target_os = "macos")]
     {
         true
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        h264_windows::mf::available()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }
@@ -744,7 +754,11 @@ pub fn create_hardware_h264_encoder() -> Result<Box<dyn HardwareVideoEncoder>> {
     {
         Ok(Box::new(h264_macos::VideoToolboxH264Encoder::new()?))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Ok(Box::new(h264_windows::mf::Encoder::new()?))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Err(anyhow!(
             "native hardware H.264 encoder is not compiled for {}; using JPEG fallback",

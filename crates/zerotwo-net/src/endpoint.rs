@@ -1412,6 +1412,8 @@ impl ZeroTwoEndpoint {
         })?;
 
         let mut session = ZeroTwoClientSession {
+            #[cfg(windows)]
+            _qos: self.socket.prioritize_peer(connection.remote_address()),
             _endpoint: self.endpoint.clone(),
             _port_mapper: self.port_mapper(),
             connection,
@@ -1451,6 +1453,8 @@ impl ZeroTwoEndpoint {
 /// and low-latency QUIC Datagrams (60fps desktop media chunks & fast human pointer updates).
 #[derive(Clone)]
 pub struct ZeroTwoClientSession {
+    #[cfg(windows)]
+    _qos: Arc<tokio::sync::oneshot::Sender<()>>,
     _endpoint: Endpoint,
     _port_mapper: Option<Arc<PortMapHandle>>,
     connection: Connection,

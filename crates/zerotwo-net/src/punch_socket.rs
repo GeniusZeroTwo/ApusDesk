@@ -347,6 +347,8 @@ fn stun_server_distinct_key(server_addr: SocketAddr) -> SocketAddr {
 }
 
 pub struct PunchingUdpSocket {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    qos: crate::qos::VideoClass,
     io: tokio::net::UdpSocket,
     inner: udp::UdpSocketState,
     is_ipv6: bool,
@@ -406,6 +408,8 @@ impl PunchingUdpSocket {
         let io = tokio::net::UdpSocket::from_std(std_sock)?;
 
         Ok(Arc::new(Self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            qos: Default::default(),
             io,
             inner,
             is_ipv6,
@@ -430,6 +434,30 @@ impl PunchingUdpSocket {
 
     pub fn is_dual_stack_ipv6(&self) -> bool {
         self.is_ipv6
+    }
+
+    #[cfg(windows)]
+    pub fn prioritize_peer(self: &Arc<Self>, peer: SocketAddr) -> Arc<oneshot::Sender<()>> {
+        use std::os::windows::io::AsRawSocket;
+        let peer = to_wire_dest(peer, self.is_ipv6);
+        let socket = self.clone();
+        let (tx, rx) = oneshot::channel();
+        // qWAVE can start a Windows service. Never block QUIC I/O on it.
+        tokio::spawn(async move {
+            let keep_alive = socket.clone();
+            let flow = tokio::task::spawn_blocking(move || {
+                crate::qos::Flow::open(socket.io.as_raw_socket() as usize, peer)
+            })
+            .await;
+            if let Ok(Ok(flow)) = flow {
+                let _ = rx.await;
+                drop(flow);
+            } else {
+                tracing::debug!("Windows video QoS unavailable for {peer}");
+            }
+            drop(keep_alive);
+        });
+        Arc::new(tx)
     }
 
     pub fn bound_port(&self) -> io::Result<u16> {
@@ -989,6 +1017,10 @@ impl AsyncUdpSocket for PunchingUdpSocket {
 
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
         self.io.try_io(Interest::WRITABLE, || {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Some(sent) = self.qos.send(&self.io, transmit) {
+                return sent;
+            }
             self.inner.send((&self.io).into(), transmit)
         })
     }

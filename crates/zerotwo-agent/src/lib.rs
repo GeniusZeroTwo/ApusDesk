@@ -411,6 +411,8 @@ impl AgentCore {
                 TransportPathProfile::DirectPhysical => direct_cfg.clone(),
             };
 
+            #[cfg(windows)]
+            let qos_socket = endpoint.punch_socket().clone();
             let core = self.clone();
             tokio::spawn(async move {
                 let connecting_res = match chosen_cfg {
@@ -419,7 +421,11 @@ impl AgentCore {
                 };
                 match connecting_res {
                     Ok(connecting) => match connecting.await {
-                        Ok(conn) => core.serve_connection(conn).await,
+                        Ok(conn) => {
+                            #[cfg(windows)]
+                            let _qos = qos_socket.prioritize_peer(conn.remote_address());
+                            core.serve_connection(conn).await
+                        }
                         Err(e) => tracing::debug!("incoming QUIC handshake failed: {e}"),
                     },
                     Err(e) => tracing::debug!("incoming QUIC accept failed: {e}"),
@@ -696,8 +702,7 @@ impl AgentCore {
                             spec.codec,
                             LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
                         );
-                        let has_native_h264 =
-                            want_hw_h264 && zerotwo_capture::is_hardware_h264_available();
+                        let has_native_h264 = want_hw_h264 && enc_slot.lock().is_some();
                         let (_, resized_rgba) = cap.capture_raw_resized(
                             spec.monitor_id,
                             policy.effective_max_dimension,
@@ -2527,7 +2532,7 @@ async fn run_overlapped_uni_media_pipeline(
                 let (img_w, img_h) = cur_arc.dimensions();
                 let prev_opt = prev_slot.lock().clone();
 
-                let is_reset = force_idr
+                let mut is_reset = force_idr
                     || prev_opt
                         .as_ref()
                         .is_none_or(|p| p.dimensions() != (img_w, img_h));
@@ -2536,10 +2541,7 @@ async fn run_overlapped_uni_media_pipeline(
                 } else if let Some(prev) = prev_opt.as_ref() {
                     if Arc::ptr_eq(prev, &cur_arc) {
                         0
-                    } else if want_hw_h264
-                        && is_hardware_h264_available()
-                        && enc_slot.lock().is_some()
-                    {
+                    } else if want_hw_h264 && enc_slot.lock().is_some() {
                         // Video uses a single full-frame reference. Stop at the
                         // first change instead of walking all 48 bitmap tiles.
                         if prev.as_raw() == cur_arc.as_raw() {
@@ -2555,7 +2557,7 @@ async fn run_overlapped_uni_media_pipeline(
                 };
 
                 // 1. Hardware H.264 over reliable QUIC Unidirectional Stream (zero lost P-frames!)
-                if want_hw_h264 && is_hardware_h264_available() {
+                if want_hw_h264 && (enc_slot.lock().is_some() || is_hardware_h264_available()) {
                     let mut enc_guard = enc_slot.lock();
                     if enc_guard.is_none()
                         && let Ok(enc) = create_hardware_h264_encoder()
@@ -2578,7 +2580,7 @@ async fn run_overlapped_uni_media_pipeline(
                         if is_reset {
                             enc.force_keyframe();
                         }
-                        if let Ok((is_kf, annex_b)) = enc.encode_rgba_frame(&cur_arc) {
+                        if let Ok((is_kf, annex_b)) = enc.encode_shared_frame(&cur_arc) {
                             let frame = UniMediaFrame {
                                 frame_id: next_fid,
                                 codec: enc.codec(),
@@ -2604,6 +2606,9 @@ async fn run_overlapped_uni_media_pipeline(
                                 wire_bytes: frame.encode(),
                             }));
                         }
+                        // The controller may still be waiting for a video frame.
+                        // A partial bitmap cannot safely reference that canvas.
+                        is_reset = true;
                     }
                     *enc_guard = None;
                 } else {

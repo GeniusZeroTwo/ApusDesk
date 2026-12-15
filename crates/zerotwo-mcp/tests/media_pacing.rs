@@ -108,7 +108,7 @@ async fn large_desktop_over_15ms_rtt() {
 #[ignore = "large window scrolling diagnostic; run with --release --ignored"]
 async fn scroll_half_desktop_over_15ms_rtt() {
     for width in [1920, 3840] {
-        let fps = measure_region(LiveMediaCodec::Jpeg, 6, width, width, true).await;
+        let fps = measure_region(LiveMediaCodec::Jpeg, 6, width, width, true, 0).await;
         assert!(fps > 30.0, "window scrolling regression: {fps:.1} fps");
     }
 }
@@ -117,13 +117,20 @@ async fn scroll_half_desktop_over_15ms_rtt() {
 #[ignore = "non-integer display scaling diagnostic; run with --release --ignored"]
 async fn scaled_desktop_over_15ms_rtt() {
     for (source, target) in [(2560, 1920), (3840, 2560)] {
-        let fps = measure_region(LiveMediaCodec::Jpeg, 6, source, target, true).await;
+        let fps = measure_region(LiveMediaCodec::Jpeg, 6, source, target, true, 0).await;
         assert!(fps > 30.0, "scaled desktop regression: {fps:.1} fps");
     }
 }
 
 async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64 {
-    measure_region(codec, delay_ms, width, width, false).await
+    measure_region(codec, delay_ms, width, width, false, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "controlled downstream packet loss; run with --release --ignored"]
+async fn motion_with_packet_loss() {
+    let fps = measure_region(LiveMediaCodec::Jpeg, 12, 1920, 1920, true, 200).await;
+    assert!(fps > 15.0, "loss recovery stalled: {fps:.1} fps");
 }
 
 async fn measure_region(
@@ -132,6 +139,7 @@ async fn measure_region(
     source_width: u32,
     width: u32,
     partial: bool,
+    drop_every: usize,
 ) -> f64 {
     let bind = || {
         ZeroTwoEndpoint::bind_addr(
@@ -160,6 +168,7 @@ async fn measure_region(
     let addr = socket.local_addr().unwrap();
     let relay = tokio::spawn(async move {
         let mut client = None;
+        let mut downstream = 0usize;
         let mut buf = [0; 2048];
         // A single FIFO keeps the delay deterministic. Spawning one timer per
         // packet introduces artificial reordering/loss on a multithreaded runtime.
@@ -180,6 +189,10 @@ async fn measure_region(
             };
             let to = if from == host_addr {
                 let Some(to) = client else { continue };
+                downstream += 1;
+                if drop_every != 0 && downstream.is_multiple_of(drop_every) {
+                    continue;
+                }
                 to
             } else {
                 client = Some(from);
@@ -219,6 +232,8 @@ async fn measure_region(
     let measure = async {
         let mut start = None;
         let mut frames = 0;
+        let mut gaps = Vec::new();
+        let mut previous = None;
         loop {
             let mut stream = session.accept_uni_stream().await.unwrap();
             let bytes = stream
@@ -236,8 +251,14 @@ async fn measure_region(
                 );
             }
             assert_eq!(frame.codec, codec, "unexpected encoder fallback");
-            let elapsed = start.get_or_insert_with(Instant::now).elapsed();
+            let now = Instant::now();
+            if let Some(last) = previous.replace(now) {
+                gaps.push(now.duration_since(last));
+            }
+            let elapsed = now.duration_since(*start.get_or_insert(now));
             if elapsed >= Duration::from_secs(2) {
+                gaps.sort_unstable();
+                eprintln!("Receive gap p95: {:?}", gaps[gaps.len() * 95 / 100]);
                 break (
                     frames as f64 / elapsed.as_secs_f64(),
                     u32::from(frame.width),
