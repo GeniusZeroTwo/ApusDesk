@@ -21,10 +21,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{Notify, mpsc, watch};
 use zerotwo_capture::{
-    ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, RgbaImage, compute_rgba_frame_hash,
-    create_hardware_h264_encoder, detect_dirty_tile_mask, encode_rgba_rects_parallel,
-    is_hardware_h264_available, merge_tile_mask_to_rects, split_fullscreen_into_parallel_bands,
-    tighten_dirty_rects_mcu_aligned, win_fast_gdi::recycle_rgba_buffer,
+    ALL_DIRTY_TILES_MASK, CaptureService, HardwareVideoEncoder, RgbaImage, balance_motion_rects,
+    compute_rgba_frame_hash, create_hardware_h264_encoder, detect_dirty_tile_mask,
+    encode_rgba_rects_parallel, is_hardware_h264_available, merge_tile_mask_to_rects,
+    split_fullscreen_into_parallel_bands, tighten_dirty_rects_mcu_aligned,
+    win_fast_gdi::recycle_rgba_buffer,
 };
 use zerotwo_control::{
     ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
@@ -2058,12 +2059,20 @@ impl MotionBudget {
         self.samples += 1;
         self.busy += busy;
         self.elapsed += frame;
-        if self.elapsed < Duration::from_millis(320) || self.samples < 5 {
+        if self.samples < 5 || self.elapsed < Duration::from_millis(120) {
             return None;
         }
         let actual = self.samples as f64 / self.elapsed.as_secs_f64();
-        let overloaded = self.busy.as_secs_f64() > self.elapsed.as_secs_f64() * 0.72
-            && actual < f64::from(fps) * 0.88;
+        let busy_fraction = self.busy.as_secs_f64() / self.elapsed.as_secs_f64();
+        // React to sustained stalls during the first scroll. Keep the longer
+        // observation window for isolated slow frames and small timing jitter.
+        // At 1080p, transient congestion during QUIC startup can look like
+        // overload even on a link that sustains the native size after warmup.
+        let severe = dimension >= 3000 && busy_fraction > 0.85 && actual < f64::from(fps) * 0.75;
+        if !severe && self.elapsed < Duration::from_millis(320) {
+            return None;
+        }
+        let overloaded = busy_fraction > 0.72 && actual < f64::from(fps) * 0.88;
         *self = Self::default();
         if !overloaded || dimension <= 1280 {
             return None;
@@ -2671,11 +2680,8 @@ async fn run_overlapped_uni_media_pipeline(
                     }
 
                     let coarse_rects = merge_tile_mask_to_rects(dirty_mask, img_w, img_h);
-                    let had_coarse_debt = (cur_pending_sharpen & dirty_mask) != 0;
                     let (patch_q, next_sharpen) = if is_lossless {
                         (100, 0)
-                    } else if dirty_count <= 6 && !had_coarse_debt {
-                        (policy.local_patch_jpeg_quality, cur_pending_sharpen)
                     } else if dirty_count <= 6 {
                         // Preserve prior coarse sharpen debt so full tiles still upgrade to Q96 4:4:4 after settling!
                         (policy.local_patch_jpeg_quality, cur_pending_sharpen)
@@ -2683,11 +2689,9 @@ async fn run_overlapped_uni_media_pipeline(
                         (policy.motion_jpeg_quality, cur_pending_sharpen | dirty_mask)
                     };
 
-                    // For localized edits (typing, cursor, clock, button hover), tighten each merged
-                    // tile down to its exact 16px-MCU-aligned changed pixel bounds (~90% fewer pixels!).
-                    let tile_rects = if dirty_count <= 6
-                        && let Some(prev) = prev_opt.as_ref()
-                    {
+                    // A scrolling window can span many tiles while leaving broad
+                    // unchanged borders. Trim those too, keeping coarse sharpen debt.
+                    let tile_rects = if let Some(prev) = prev_opt.as_ref() {
                         let tight = tighten_dirty_rects_mcu_aligned(prev, &cur_arc, &coarse_rects);
                         if tight.is_empty() {
                             coarse_rects
@@ -2698,6 +2702,7 @@ async fn run_overlapped_uni_media_pipeline(
                         coarse_rects
                     };
 
+                    let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
                     let out_rects =
                         encode_rgba_rects_parallel(&cur_arc, &tile_rects, img_fmt, patch_q)?;
                     let frame = UniMediaFrame {
@@ -2740,6 +2745,9 @@ async fn run_overlapped_uni_media_pipeline(
                         (cur_pending_sharpen, 0u64)
                     };
                     let tile_rects = merge_tile_mask_to_rects(batch_mask, img_w, img_h);
+                    // A full-screen settle pass otherwise merges into one slow
+                    // JPEG, holding up the next motion frame on the encoder.
+                    let tile_rects = balance_motion_rects(tile_rects, fullscreen_bands);
                     let out_rects = encode_rgba_rects_parallel(
                         &cur_arc,
                         &tile_rects,
@@ -2908,7 +2916,15 @@ mod tests {
         for _ in 0..60 {
             assert_eq!(budget.observe(ms(33), ms(32), 30, 3840), None);
         }
-        assert!((0..12).any(|_| budget.observe(ms(33), ms(30), 60, 3840) == Some(1920)));
+        // An isolated delayed frame must not lower resolution.
+        assert_eq!(budget.observe(ms(70), ms(68), 60, 3840), None);
+        for _ in 0..16 {
+            assert_eq!(budget.observe(ms(16), ms(5), 60, 3840), None);
+        }
+        assert!((0..6).any(|_| budget.observe(ms(33), ms(30), 60, 3840) == Some(1920)));
+        for _ in 0..5 {
+            assert_eq!(budget.observe(ms(33), ms(30), 60, 1920), None);
+        }
         for _ in 0..60 {
             assert_eq!(budget.observe(ms(33), ms(31), 60, 1280), None);
         }

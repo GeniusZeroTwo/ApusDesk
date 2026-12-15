@@ -60,6 +60,7 @@ rustls-native-certs = "0.8"
 xcap = "0.9.11"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+rayon = "1.11"
 
 # Input simulation & clipboard
 enigo = "0.6.1"

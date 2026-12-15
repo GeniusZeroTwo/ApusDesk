@@ -154,6 +154,7 @@ pub(crate) struct MediaFrameInbox {
     latest_cursor_shape: Option<RemoteCursorShape>,
     cursor_dirty: bool,
     highest_cursor_seq: Option<u32>,
+    waiting_pull: std::sync::Weak<tokio::sync::Notify>,
     wakeup_armed: bool,
     wakeup_armed_at: Option<std::time::Instant>,
 }
@@ -192,6 +193,9 @@ pub(crate) fn cull_occluded_media_rects(rects: &mut Vec<MediaRect>) {
 
 impl MediaFrameInbox {
     pub(crate) fn clear(&mut self) {
+        if let Some(waiter) = std::mem::take(&mut self.waiting_pull).upgrade() {
+            waiter.notify_one();
+        }
         self.active_conn_id = None;
         self.frames.clear();
         self.latest_cursor_shape = None;
@@ -202,13 +206,33 @@ impl MediaFrameInbox {
     }
 
     pub(crate) fn reset_for_connection(&mut self, conn_id: usize) {
+        self.clear();
         self.active_conn_id = Some(conn_id);
-        self.frames.clear();
-        self.latest_cursor_shape = None;
-        self.cursor_dirty = false;
-        self.highest_cursor_seq = None;
-        self.wakeup_armed = false;
-        self.wakeup_armed_at = None;
+    }
+
+    // While streaming, park one WebView request until the next frame arrives,
+    // avoiding an event + JS round trip per refresh. A quiet desktop goes back
+    // to edge-triggered wakeups. Never let a previous session drain the new one.
+    async fn pull(inbox: &Mutex<Self>) -> Vec<u8> {
+        let waiter = {
+            let mut queue = inbox.lock();
+            if queue.waiting_pull.strong_count() != 0 {
+                return Vec::new();
+            }
+            if queue.active_conn_id.is_none() || queue.cursor_dirty || !queue.frames.is_empty() {
+                return queue.drain_packed_binary();
+            }
+            let waiter = Arc::new(tokio::sync::Notify::new());
+            queue.waiting_pull = Arc::downgrade(&waiter);
+            waiter
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(100), waiter.notified()).await;
+        let mut queue = inbox.lock();
+        if !queue.waiting_pull.ptr_eq(&Arc::downgrade(&waiter)) {
+            return Vec::new();
+        }
+        queue.waiting_pull = std::sync::Weak::new();
+        queue.drain_packed_binary()
     }
 
     #[cfg(test)]
@@ -232,6 +256,7 @@ impl MediaFrameInbox {
             return (false, false);
         }
         self.latest_rtt_ms = rtt_ms;
+        let mut need_pli = false;
 
         if frame.is_cursor_only() {
             let Some(shape) = frame.cursor_shape else {
@@ -262,8 +287,6 @@ impl MediaFrameInbox {
                 frame.codec,
                 LiveMediaCodec::H264AnnexB | LiveMediaCodec::HevcAnnexB
             );
-            let mut need_pli = false;
-
             if frame.keyframe {
                 // An IDR / full-canvas keyframe supersedes all older unrendered frames in Rust memory!
                 self.frames.clear();
@@ -295,22 +318,6 @@ impl MediaFrameInbox {
                     self.frames.push_back(frame);
                 }
             }
-
-            let now = std::time::Instant::now();
-            let watchdog_expired = self.wakeup_armed
-                && self
-                    .wakeup_armed_at
-                    .is_some_and(|at| now.saturating_duration_since(at) >= MEDIA_WAKEUP_WATCHDOG);
-            let has_pending = !self.frames.is_empty() || self.cursor_dirty;
-            let should_wake = (!self.wakeup_armed || watchdog_expired) && has_pending;
-            if should_wake {
-                self.wakeup_armed = true;
-                self.wakeup_armed_at = Some(now);
-            } else if !has_pending {
-                self.wakeup_armed = false;
-                self.wakeup_armed_at = None;
-            }
-            return (should_wake, need_pli);
         }
 
         let now = std::time::Instant::now();
@@ -323,11 +330,17 @@ impl MediaFrameInbox {
         if should_wake {
             self.wakeup_armed = true;
             self.wakeup_armed_at = Some(now);
+            if !watchdog_expired
+                && let Some(waiter) = self.waiting_pull.upgrade()
+            {
+                waiter.notify_one();
+                return (false, need_pli);
+            }
         } else if !has_pending {
             self.wakeup_armed = false;
             self.wakeup_armed_at = None;
         }
-        (should_wake, false)
+        (should_wake, need_pli)
     }
 
     /// Drain all queued frames (and/or static-screen cursor updates), coalescing consecutive
@@ -2139,8 +2152,10 @@ fn spawn_gui_session_workers(
 }
 
 #[tauri::command]
-fn pull_media_frames(state: State<'_, Arc<ControllerAppState>>) -> IpcBinaryResponse {
-    IpcBinaryResponse::new(state.media_inbox.lock().drain_packed_binary())
+async fn pull_media_frames(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<IpcBinaryResponse, String> {
+    Ok(IpcBinaryResponse::new(MediaFrameInbox::pull(&state.media_inbox).await))
 }
 
 #[tauri::command]
@@ -3643,6 +3658,38 @@ async fn wait_for_termination_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parked_pull_skips_wakeup_and_cannot_steal_the_next_connections_frame() {
+        let inbox = Mutex::new(MediaFrameInbox::default());
+        inbox.lock().reset_for_connection(1);
+        let cursor = || UniMediaFrame::cursor_only(1, RemoteCursorShape::ResizeEW);
+        let (bytes, ()) = tokio::join!(
+            biased;
+            MediaFrameInbox::pull(&inbox),
+            async {
+                assert_eq!(inbox.lock().push_for_conn(Some(1), cursor(), 12), (false, false));
+            }
+        );
+        assert_eq!(bytes[11], RemoteCursorShape::ResizeEW.to_wire_byte());
+
+        let (stale, ()) = tokio::join!(
+            biased;
+            MediaFrameInbox::pull(&inbox),
+            async {
+                let mut queue = inbox.lock();
+                queue.reset_for_connection(2);
+                assert_eq!(queue.push_for_conn(Some(2), cursor(), 9), (true, false));
+            }
+        );
+        assert!(stale.is_empty());
+        let bytes = MediaFrameInbox::pull(&inbox).await;
+        assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 9);
+        assert!(MediaFrameInbox::pull(&inbox).await.is_empty());
+        let next = UniMediaFrame::cursor_only(2, RemoteCursorShape::Default);
+        let (wake, _) = inbox.lock().push_for_conn(Some(2), next, 9);
+        assert!(wake);
+    }
 
     #[tokio::test]
     async fn controller_app_state_exit_cleanup_removes_hub_json_and_stops_listener() {

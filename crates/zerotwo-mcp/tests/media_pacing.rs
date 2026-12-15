@@ -18,6 +18,7 @@ struct MovingDesktop {
     phase: AtomicU8,
     width: u32,
     moving: AtomicBool,
+    partial: bool,
 }
 
 impl ScreenCapturer for MovingDesktop {
@@ -38,7 +39,12 @@ impl ScreenCapturer for MovingDesktop {
         {
             if self.width > 1280 {
                 // Textured scroll exercises full-viewport JPEG byte budgets.
-                for (x, run) in row.chunks_mut(32).enumerate() {
+                let end = if self.partial {
+                    row.len() / 2
+                } else {
+                    row.len()
+                };
+                for (x, run) in row[..end].chunks_mut(32).enumerate() {
                     let v = ((y + phase as usize * 3) / 4).wrapping_mul(73) ^ (x * 153);
                     run.fill(v as u8);
                 }
@@ -98,7 +104,35 @@ async fn large_desktop_over_15ms_rtt() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "large window scrolling diagnostic; run with --release --ignored"]
+async fn scroll_half_desktop_over_15ms_rtt() {
+    for width in [1920, 3840] {
+        let fps = measure_region(LiveMediaCodec::Jpeg, 6, width, width, true).await;
+        assert!(fps > 30.0, "window scrolling regression: {fps:.1} fps");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "non-integer display scaling diagnostic; run with --release --ignored"]
+async fn scaled_desktop_over_15ms_rtt() {
+    for (source, target) in [(2560, 1920), (3840, 2560)] {
+        let fps = measure_region(LiveMediaCodec::Jpeg, 6, source, target, true).await;
+        assert!(fps > 30.0, "scaled desktop regression: {fps:.1} fps");
+    }
+}
+
 async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64 {
+    measure_region(codec, delay_ms, width, width, false).await
+}
+
+async fn measure_region(
+    codec: LiveMediaCodec,
+    delay_ms: u64,
+    source_width: u32,
+    width: u32,
+    partial: bool,
+) -> f64 {
     let bind = || {
         ZeroTwoEndpoint::bind_addr(
             "127.0.0.1:0".parse().unwrap(),
@@ -111,7 +145,8 @@ async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64
     let fingerprint = host.identity().fingerprint_hex.clone();
     let desktop = Arc::new(MovingDesktop {
         phase: AtomicU8::new(0),
-        width,
+        width: source_width,
+        partial,
         moving: AtomicBool::new(true),
     });
     let agent = AgentCore::new(
@@ -215,7 +250,7 @@ async fn measure_motion(codec: LiveMediaCodec, delay_ms: u64, width: u32) -> f64
         .await
         .unwrap();
     eprintln!(
-        "{width}px {codec:?}, RTT {:?}: {fps:.1} received frames/s, motion width {motion_width}",
+        "{source_width}px -> {width}px {codec:?}, RTT {:?}: {fps:.1} received frames/s, motion width {motion_width}",
         session.rtt()
     );
     if delay_ms == 0 {

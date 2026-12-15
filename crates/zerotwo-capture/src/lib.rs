@@ -23,6 +23,7 @@ use image::{
     imageops::FilterType,
 };
 use parking_lot::{Mutex, RwLock};
+use rayon::prelude::*;
 use zerotwo_proto::{
     DEFAULT_DATAGRAM_MEDIA_CHUNK_SIZE, ImageFormat, LiveMediaCodec, MediaDatagramHeader, MediaRect,
     MonitorInfo, fragment_media_frame,
@@ -805,9 +806,27 @@ pub fn extract_annex_b_nal_by_type(bitstream: &[u8], target_nal_type: u8) -> Opt
     None
 }
 
-/// High-speed fixed-point (`Q8`) center-aligned bilinear RGBA8 resizer (~15x faster than two-pass
-/// floating-point `image::imageops::resize(..., FilterType::Triangle)` on 1080p/Retina frames)
-/// backed by `take_pooled_rgba_buffer` to eliminate per-frame 8–16 MiB heap allocations.
+// Split large outputs by scanline, sharing the bounded encoder pool across
+// displays. A small resize should cost less than a worker round trip.
+fn resize_rows(dst: &mut [u8], stride: usize, row: impl Fn(usize, &mut [u8]) + Sync) {
+    if dst.len() >= 512 * 1024 * 4
+        && let Some(pool) = MEDIA_POOL.as_ref()
+        && pool.current_num_threads() > 1
+    {
+        pool.install(|| {
+            dst.par_chunks_exact_mut(stride)
+                .with_min_len(32)
+                .enumerate()
+                .for_each(|(y, out)| row(y, out));
+        });
+    } else {
+        for (y, out) in dst.chunks_exact_mut(stride).enumerate() {
+            row(y, out);
+        }
+    }
+}
+
+/// Center-aligned Q8 bilinear interpolation, rounded once after both axes.
 pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     if dst_w == 0 || dst_h == 0 {
         return RgbaImage::new(0, 0);
@@ -824,16 +843,15 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
             .unwrap_or_else(|| RgbaImage::new(dst_w, dst_h));
     }
 
+    let src_raw = src.as_raw();
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
     // 4K -> 1080p: a 2:1 center-aligned bilinear sample is exactly the
     // rounded average of four adjacent pixels. No coordinate table or gather.
     if src_w == 2 * dst_w && src_h == 2 * dst_h {
-        let stride = src_w as usize * 4;
-        for (rows, out) in src
-            .as_raw()
-            .chunks_exact(stride * 2)
-            .zip(dst_buf.chunks_exact_mut(dst_w as usize * 4))
-        {
-            let (top, bottom) = rows.split_at(stride);
+        resize_rows(&mut dst_buf, dst_stride, |y, out| {
+            let start = y * 2 * src_stride;
+            let (top, bottom) = src_raw[start..start + 2 * src_stride].split_at(src_stride);
             for ((a, b), pixel) in top
                 .as_chunks::<8>()
                 .0
@@ -846,7 +864,7 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
                         >> 2) as u8;
                 }
             }
-        }
+        });
         return RgbaImage::from_raw(dst_w, dst_h, dst_buf).expect("exact half-size RGBA");
     }
 
@@ -866,13 +884,10 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
         x_lut.push((x0 * 4, x1 * 4, wx));
     }
 
-    let src_raw = src.as_raw();
-    let src_stride = (src_w as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
     let max_sy_fp = ((src_h - 1) as i64) * 256;
 
-    for dy in 0..dst_h {
-        let num = ((2 * i64::from(dy) + 1) * i64::from(src_h) - i64::from(dst_h)) * 128;
+    resize_rows(&mut dst_buf, dst_stride, |dy, out_row| {
+        let num = ((2 * dy as i64 + 1) * i64::from(src_h) - i64::from(dst_h)) * 128;
         let pos_fp = (num / i64::from(dst_h)).clamp(0, max_sy_fp);
         let y0 = (pos_fp >> 8) as usize;
         let y1 = (y0 + 1).min(src_h as usize - 1);
@@ -885,7 +900,6 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
 
         let row0 = &src_raw[y0 * src_stride..(y0 + 1) * src_stride];
         let row1 = &src_raw[y1 * src_stride..(y1 + 1) * src_stride];
-        let out_row = &mut dst_buf[(dy as usize) * dst_stride..((dy as usize) + 1) * dst_stride];
 
         for (&(bx0, bx1, wx), dst_px) in x_lut.iter().zip(out_row.as_chunks_mut::<4>().0) {
             let inv_wx = 256 - wx;
@@ -900,7 +914,7 @@ pub fn fast_bilinear_resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Rgb
                 dst_px[c] = ((top * inv_wy + bot * wy + 32_768) >> 16) as u8;
             }
         }
-    }
+    });
 
     RgbaImage::from_raw(dst_w, dst_h, dst_buf).unwrap_or_else(|| RgbaImage::new(dst_w, dst_h))
 }
@@ -1148,27 +1162,30 @@ pub fn tighten_dirty_rects_mcu_aligned(
             })
             .unwrap_or(min_y);
 
-        // 3. Dynamic-window horizontal bounds `[min_x, max_x]` across `[min_y..=max_y]`
+        // Only inspect pixels outside the bounds found so far. Compare the
+        // unchanged margins in bulk: scrolling windows often leave hundreds
+        // of identical pixels on either side of every scanline.
         let mut min_x = rx1;
         let mut max_x = rx0;
         for y in min_y..=max_y {
             let off = y * stride;
-            if let Some(x) = (rx0..min_x).find(|&x| {
-                let px_off = off + x * 4;
-                prev_raw[px_off..px_off + 4] != cur_raw[px_off..px_off + 4]
-            }) {
-                min_x = x;
-                if x > max_x {
-                    max_x = x;
-                }
-            }
-            if max_x + 1 < rx1
-                && let Some(x) = (max_x.max(min_x)..rx1).rev().find(|&x| {
-                    let px_off = off + x * 4;
-                    prev_raw[px_off..px_off + 4] != cur_raw[px_off..px_off + 4]
-                })
+            let a = prev_raw[off + byte_x0..off + byte_x1].as_chunks::<4>().0;
+            let b = cur_raw[off + byte_x0..off + byte_x1].as_chunks::<4>().0;
+            let left = min_x - rx0;
+            if a[..left] != b[..left]
+                && let Some(x) = a[..left].iter().zip(&b[..left]).position(|(p, q)| p != q)
             {
-                max_x = x;
+                min_x = rx0 + x;
+                max_x = max_x.max(min_x);
+            }
+            let right = max_x + 1 - rx0;
+            if a[right..] != b[right..]
+                && let Some(x) = a[right..]
+                    .iter()
+                    .zip(&b[right..])
+                    .rposition(|(p, q)| p != q)
+            {
+                max_x = rx0 + right + x;
             }
             if min_x == rx0 && max_x + 1 == rx1 {
                 break;
@@ -1202,7 +1219,7 @@ pub fn tighten_dirty_rects_mcu_aligned(
 
 /// Split a full-screen `(0, 0, img_w, img_h)` frame into up to `max_bands` horizontal 16px-aligned
 /// full-width strips (`x = 0, w = img_w`) so multi-core CPU encoders can compress full-screen
-/// keyframes & fast-scroll frames ZERO-COPY in parallel across vCPUs via `std::thread::scope`.
+/// keyframes and fast-scroll frames directly from the original rows.
 pub fn split_fullscreen_into_parallel_bands(
     img_w: u32,
     img_h: u32,
@@ -1352,69 +1369,74 @@ pub fn encode_rgba_rect(
     }
 }
 
-/// Encode a batch of dirty rectangles or horizontal full-screen bands concurrently across up to
-/// 4 CPU threads via `std::thread::scope` (zero thread-spawn overhead when `rects.len() <= 1`).
+/// Window scrolling often merges into one large rectangle. Split just the
+/// dominant patch on MCU boundaries without turning small edits into more IPC.
+pub fn balance_motion_rects(mut rects: Vec<TileCoordRect>, max_bands: usize) -> Vec<TileCoordRect> {
+    let max_bands = max_bands.min(8);
+    if rects.len() >= max_bands || rects.is_empty() {
+        return rects;
+    }
+    let area = |r: &TileCoordRect| u64::from(r.w) * u64::from(r.h);
+    let (index, &largest) = rects
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, r)| area(r))
+        .unwrap();
+    let bands = (area(&largest) / (512 * 512)) as usize;
+    if bands >= 2 && largest.h > 64 {
+        let strips = split_fullscreen_into_parallel_bands(
+            largest.w,
+            largest.h,
+            bands.min(max_bands + 1 - rects.len()),
+        );
+        rects.splice(
+            index..=index,
+            strips.into_iter().map(|r| TileCoordRect {
+                x: largest.x,
+                y: largest.y + r.y,
+                ..r
+            }),
+        );
+    }
+    rects
+}
+
+// Share the workers across frames and viewers instead of starting up to
+// four new OS threads per frame. Keep room for capture and QUIC processing.
+static MEDIA_POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> =
+    std::sync::LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.clamp(1, 4))
+            .thread_name(|idx| format!("apus-image-{idx}"))
+            .build()
+            .ok()
+    });
+
+/// Indexed parallel iteration keeps overlapping patches in paint order.
 pub fn encode_rgba_rects_parallel(
     rgba: &RgbaImage,
     rects: &[TileCoordRect],
     format: ImageFormat,
     quality: u8,
 ) -> Result<Vec<MediaRect>> {
-    if rects.is_empty() {
-        return Ok(Vec::new());
-    }
-    if rects.len() == 1 {
-        let tr = rects[0];
-        let mut scratch = Vec::new();
-        let data = encode_rgba_rect(rgba, tr, format, quality, &mut scratch)?;
-        return Ok(vec![MediaRect {
+    let encode = |scratch: &mut Vec<u8>, &tr: &TileCoordRect| -> Result<MediaRect> {
+        let data = encode_rgba_rect(rgba, tr, format, quality, scratch)?;
+        Ok(MediaRect {
             x: tr.x.min(u16::MAX as u32) as u16,
             y: tr.y.min(u16::MAX as u32) as u16,
             w: tr.w.min(u16::MAX as u32) as u16,
             h: tr.h.min(u16::MAX as u32) as u16,
             data,
-        }]);
+        })
+    };
+    if rects.len() > 1
+        && let Some(pool) = MEDIA_POOL.as_ref()
+    {
+        return pool.install(|| rects.par_iter().map_init(Vec::new, encode).collect());
     }
-
-    let max_workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
-        .unwrap_or(2)
-        .min(rects.len());
-    let chunk_size = rects.len().div_ceil(max_workers);
-
-    let chunk_results: Vec<Result<Vec<MediaRect>>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(max_workers);
-        for slice in rects.chunks(chunk_size) {
-            handles.push(s.spawn(move || -> Result<Vec<MediaRect>> {
-                let mut local_scratch = Vec::new();
-                let mut part = Vec::with_capacity(slice.len());
-                for &tr in slice {
-                    let data = encode_rgba_rect(rgba, tr, format, quality, &mut local_scratch)?;
-                    part.push(MediaRect {
-                        x: tr.x.min(u16::MAX as u32) as u16,
-                        y: tr.y.min(u16::MAX as u32) as u16,
-                        w: tr.w.min(u16::MAX as u32) as u16,
-                        h: tr.h.min(u16::MAX as u32) as u16,
-                        data,
-                    });
-                }
-                Ok(part)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(anyhow!("parallel rect encoder worker panicked")))
-            })
-            .collect()
-    });
-
-    let mut out = Vec::with_capacity(rects.len());
-    for res in chunk_results {
-        out.extend(res?);
-    }
-    Ok(out)
+    let mut scratch = Vec::new();
+    rects.iter().map(|r| encode(&mut scratch, r)).collect()
 }
 
 pub fn encode_rgba(rgba: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>> {
@@ -1432,6 +1454,72 @@ pub fn encode_rgba(rgba: &RgbaImage, format: ImageFormat, quality: u8) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_resizes_match_serial_strips_across_worker_boundaries() {
+        // Each strip scales by the same ratio as the full canvas. Non-power
+        // of two heights exercise row offsets and uneven worker splits.
+        for (w, h, dw, dh) in [(2048, 130, 1024, 65), (1536, 99, 1024, 66)] {
+            let src = RgbaImage::from_fn(w, h * 8, |x, y| {
+                Rgba([x as u8, y as u8, (x ^ y) as u8, (x * y) as u8])
+            });
+            let full = fast_bilinear_resize_rgba(&src, dw, dh * 8);
+            for i in 0..8 {
+                let strip = image::imageops::crop_imm(&src, 0, i * h, w, h).to_image();
+                let expected = fast_bilinear_resize_rgba(&strip, dw, dh);
+                let actual = image::imageops::crop_imm(&full, 0, i * dh, dw, dh).to_image();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn trimmed_window_preserves_late_edits_on_both_margins() {
+        let prev = RgbaImage::new(1920, 1080);
+        let mut cur = prev.clone();
+        // A wide scrolling window with two distant changes on later rows.
+        for y in 207..895 {
+            for x in 395..1511 {
+                cur.put_pixel(x, y, Rgba([4, 5, 6, 255]));
+            }
+        }
+        cur.put_pixel(301, 749, Rgba([1; 4]));
+        cur.put_pixel(1600, 894, Rgba([1; 4]));
+        let mask = detect_dirty_tile_mask(&prev, &cur);
+        assert!((7..=34).contains(&mask.count_ones()));
+        let coarse = merge_tile_mask_to_rects(mask, 1920, 1080);
+        let rects = tighten_dirty_rects_mcu_aligned(&prev, &cur, &coarse);
+        assert_eq!(rects.len(), 1);
+        let rect = rects[0];
+        assert_eq!((rect.x, rect.y), (288, 192));
+        assert_eq!((rect.x + rect.w, rect.y + rect.h), (1616, 896));
+    }
+
+    #[test]
+    fn scrolling_window_bands_preserve_offset_edges_and_paint_order() {
+        let window = TileCoordRect {
+            x: 192,
+            y: 16,
+            w: 1536,
+            h: 1071,
+        };
+        let caret = TileCoordRect {
+            x: 240,
+            y: 400,
+            w: 16,
+            h: 32,
+        };
+        let mut bands = balance_motion_rects(vec![window, caret], 4);
+        assert_eq!(bands.pop(), Some(caret));
+        assert!((2..=3).contains(&bands.len()));
+        let mut y = window.y;
+        for band in bands {
+            assert_eq!((band.x, band.y, band.w), (window.x, y, window.w));
+            assert_eq!(y % 16, 0);
+            y += band.h;
+        }
+        assert_eq!(y, window.y + window.h);
+    }
 
     #[test]
     fn retina_and_multi_monitor_negative_offset_dpi_mapping_precision() {

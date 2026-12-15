@@ -1751,7 +1751,11 @@
 
   let pendingVideoFrame = null;
   let videoPaint = null;
-  let lastVideoPaint = 0;
+  let lastVideoPaint = -Infinity;
+  let lastBitmapPaint = -Infinity;
+  // Leave a little slack under the 16.67ms frame interval for timer jitter.
+  // Only space bursts; an on-time frame pays no scheduling delay.
+  const MIN_PAINT_GAP_MS = 14;
   function paintLatestVideo() {
     videoPaint = null;
     const frame = pendingVideoFrame;
@@ -1774,8 +1778,9 @@
   }
 
   function closeHardwareDecoder() {
-    if (videoPaint !== null) cancelAnimationFrame(videoPaint);
+    if (videoPaint !== null) clearTimeout(videoPaint);
     videoPaint = null;
+    lastVideoPaint = -Infinity;
     pendingVideoFrame?.close();
     pendingVideoFrame = null;
     if (state.hwDecoder) {
@@ -2627,21 +2632,28 @@
     }
     try {
       closeHardwareDecoder();
-      state.hwDecoder = new VideoDecoder({
+      const decoder = new VideoDecoder({
         output: (videoFrame) => {
+          if (decoder !== state.hwDecoder || !state.connected || document.hidden) {
+            videoFrame.close();
+            return;
+          }
           state.hwConsecutiveErrors = 0;
-          // Present paced output immediately. A 30Hz WebView animation clock
-          // must not discard every other decoded frame on a 60Hz desktop.
+          // Present normally spaced frames immediately. If the decoder releases
+          // a burst, keep its newest frame until the next paint opportunity.
+          // A throttled WebView animation clock can otherwise take 33ms or more.
           pendingVideoFrame?.close();
           pendingVideoFrame = videoFrame;
-          if (!document.hidden && performance.now() - lastVideoPaint >= 8) {
-            if (videoPaint !== null) cancelAnimationFrame(videoPaint);
+          const untilPaint = MIN_PAINT_GAP_MS - (performance.now() - lastVideoPaint);
+          if (untilPaint <= 0) {
+            if (videoPaint !== null) clearTimeout(videoPaint);
             paintLatestVideo();
           } else if (videoPaint === null) {
-            videoPaint = requestAnimationFrame(paintLatestVideo);
+            videoPaint = setTimeout(paintLatestVideo, untilPaint);
           }
         },
         error: (e) => {
+          if (decoder !== state.hwDecoder) return;
           console.warn("WebCodecs VideoDecoder error:", e);
           state.hwConsecutiveErrors++;
           closeHardwareDecoder();
@@ -2655,6 +2667,7 @@
           requestPliKeyframe();
         },
       });
+      state.hwDecoder = decoder;
       state.hwDecoder.configure({
         codec: codecStr,
         optimizeForLatency: true,
@@ -2691,7 +2704,7 @@
     return null;
   }
 
-  async function consumeZtfbBatch(bytes, sessionGen) {
+  async function consumeZtfbBatch(bytes, sessionGen, previous) {
     const len = bytes.byteLength;
     if (len < 12) return;
     const view = new DataView(bytes.buffer, bytes.byteOffset, len);
@@ -2748,6 +2761,8 @@
 
       // 1. Hardware VideoToolbox / MediaFoundation H.264 & HEVC Annex-B Zero-Copy Path
       if (codecByte === 2 || codecByte === 3) {
+        await previous;
+        if (!state.connected || state.mediaSessionGen !== sessionGen) return;
         const wanted = selectedCodec();
         if (wanted !== "h264_annex_b" && wanted !== "hevc_annex_b") {
           continue;
@@ -2807,60 +2822,65 @@
         continue;
       }
 
-      // 2. Parallel Native Worker JPEG / WebP Dirty-Rect Upload Path (already Rust-side coalesced & occlusion-culled)
-      if (state.hwDecoder) closeHardwareDecoder();
-      state.latestCodecLabel = codecByte === 1 ? "WebP" : "JPEG";
-      if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) {
-        continue;
-      }
+      // Independent JPEG/WebP patches can decode ahead of the preceding batch,
+      // but must reach the canvas in wire order, including overlapping tiles.
       const mime = codecByte === 1 ? "image/webp" : "image/jpeg";
-      const decoded = await Promise.all(
+      const decoded = await Promise.allSettled(
         rects.map(async (r) => {
           const bmp = await createImageBitmap(new Blob([r.data], { type: mime }), FAST_BITMAP_OPTS);
           return { r, bmp };
         })
       );
-      if (!state.connected || state.mediaSessionGen !== sessionGen) {
-        for (const { bmp } of decoded) bmp.close();
-        return;
-      }
-
-      const firstBmp = decoded[0].bmp;
-      const effW = width > 0 ? width : firstBmp.width;
-      const effH = height > 0 ? height : firstBmp.height;
-      let resized = false;
-      if (
-        decoded.length === 1 &&
-        decoded[0].r.x === 0 &&
-        decoded[0].r.y === 0 &&
-        (decoded[0].r.w === 0 || decoded[0].r.w === effW) &&
-        (decoded[0].r.h === 0 || decoded[0].r.h === effH)
-      ) {
-        resized = desktopPresenter.presentFull(firstBmp.width, firstBmp.height, firstBmp);
-      } else {
-        resized = desktopPresenter.presentRects(effW, effH, decoded);
-      }
-      for (const { bmp } of decoded) {
-        bmp.close();
-      }
-      if (resized) {
-        overlayCanvas.width = effW;
-        overlayCanvas.height = effH;
-        applyViewModeLayout(false);
-      }
-      state.lastRenderedFrameId = frameId;
-      state.hasRenderedFrame = true;
-      if (!stationarySharpen) {
-        state.motionFramesThisSec += motionCount;
-        state.framesThisSec++;
+      try {
+        await previous;
+        if (!state.connected || state.mediaSessionGen !== sessionGen) return;
+        const failure = decoded.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
+        if (!keyframe && !seqIsNewer(frameId, state.lastRenderedFrameId)) continue;
+        if (state.hwDecoder) closeHardwareDecoder();
+        // A slow decode followed by a quick one can complete both in the
+        // same tick. Keep these patches ordered across separate refreshes.
+        const gap = MIN_PAINT_GAP_MS - (performance.now() - lastBitmapPaint);
+        if (gap > 0 && !stationarySharpen && state.hasRenderedFrame && !document.hidden) {
+          await new Promise((resolve) => setTimeout(resolve, gap));
+          if (!state.connected || state.mediaSessionGen !== sessionGen) return;
+        }
+        state.latestCodecLabel = codecByte === 1 ? "WebP" : "JPEG";
+        lastBitmapPaint = performance.now();
+        presentBitmap(width, height, decoded.map((result) => result.value));
+        state.lastRenderedFrameId = frameId;
+        state.hasRenderedFrame = true;
+        if (!stationarySharpen) {
+          state.motionFramesThisSec += motionCount;
+          state.framesThisSec++;
+        }
+      } finally {
+        for (const result of decoded) result.value?.bmp.close();
       }
     }
   }
 
-  // Overlap a single IPC read with bitmap decoding. Keep rendering ordered
-  // and leave further frames in the Rust inbox for occlusion culling.
+  function presentBitmap(width, height, decoded) {
+    const { r, bmp } = decoded[0];
+    const effW = width || bmp.width;
+    const effH = height || bmp.height;
+    const full = decoded.length === 1 && !r.x && !r.y &&
+      (!r.w || r.w === effW) && (!r.h || r.h === effH);
+    const resized = full
+      ? desktopPresenter.presentFull(bmp.width, bmp.height, bmp)
+      : desktopPresenter.presentRects(effW, effH, decoded);
+    if (resized) {
+      overlayCanvas.width = effW;
+      overlayCanvas.height = effH;
+      applyViewModeLayout(false);
+    }
+  }
+
+  // One outstanding IPC read, at most two batches decoding. When both are
+  // busy leave the rest in Rust, where newer rectangles can supersede them.
   let activeRender = Promise.resolve();
   async function drainMediaFrames() {
+    if (document.hidden || !state.connected) return;
     if (state.drainingMedia) {
       state.mediaWakeupPending = true;
       return;
@@ -2874,14 +2894,19 @@
         if (!state.connected || state.mediaSessionGen !== sessionGen) break;
         const bytes = toUint8View(rawResp);
         if (bytes && bytes.byteLength >= 12) {
-          await activeRender;
-          if (!state.connected || state.mediaSessionGen !== sessionGen) break;
-          activeRender = consumeZtfbBatch(bytes, sessionGen).catch((e) => {
+          const previous = activeRender;
+          activeRender = consumeZtfbBatch(bytes, sessionGen, previous).catch((e) => {
+            if (state.mediaSessionGen !== sessionGen) return;
             console.warn("Media decode failed:", e);
             requestPliKeyframe();
           });
+          await previous;
+          if (state.mediaSessionGen !== sessionGen) break;
+          // Park the next read before the next frame arrives. An empty
+          // response means the stream went idle; resume on the next wakeup.
+          state.mediaWakeupPending = true;
         }
-      } while (state.mediaWakeupPending && state.connected);
+      } while (state.mediaWakeupPending && state.connected && !document.hidden);
     } catch (e) {
       console.warn("drainMediaFrames error:", e);
     } finally {
@@ -3609,6 +3634,7 @@
       releaseAllHeldInputs();
     } else if (state.connected) {
       scheduleLayoutRefresh();
+      if (state.hwDecoder) requestPliKeyframe();
       drainMediaFrames();
     } else {
       refreshHostedAgentInfo();

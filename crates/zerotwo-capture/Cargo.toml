@@ -13,6 +13,7 @@ bytes.workspace = true
 xcap.workspace = true
 image.workspace = true
 jpeg-encoder.workspace = true
+rayon.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
