@@ -31,8 +31,8 @@ fn print_usage() {
          Options for `sign-manifest`:\n\
            --version <VER>          Release version / tag (e.g. v0.8.1 or 0.8.1)\n\
            --output <PATH>          Output path for signed latest.json\n\
-           --base-url <URL>         Download gateway (default: {DEFAULT_UPDATE_BASE_URL})\n\
-           --github-repo <REPO>     Fallback GitHub repo owner/name (default: {DEFAULT_GITHUB_REPO}, `none` to omit)\n\
+           --base-url <URL>         Fallback download gateway (default: {DEFAULT_UPDATE_BASE_URL})\n\
+           --github-repo <REPO>     Primary GitHub repo owner/name (default: {DEFAULT_GITHUB_REPO}, `none` to omit)\n\
            --release-tag <TAG>      GitHub Release tag (default: v<VERSION>)\n\
            --cf-pages-25mib-fallback Omit Cloudflare Pages URL for any asset > 25 MiB and route it directly to GitHub Releases\n\
            --enforce-cf-pages-limit Fail if any signed asset exceeds Cloudflare Pages 25 MiB single-file limit\n\
@@ -164,7 +164,7 @@ fn cmd_pubkey(args: &[String]) -> Result<()> {
 fn cmd_sign_manifest(args: &[String]) -> Result<()> {
     let mut version: Option<String> = None;
     let mut output: Option<PathBuf> = None;
-    let mut primary_base = DEFAULT_UPDATE_BASE_URL.to_string();
+    let mut gateway_base = DEFAULT_UPDATE_BASE_URL.to_string();
     let mut github_repo = Some(DEFAULT_GITHUB_REPO.to_string());
     let mut release_tag: Option<String> = None;
     let mut notes: Option<String> = None;
@@ -187,7 +187,7 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
                 i += 2;
             }
             "--base-url" | "--r2-base-url" if i + 1 < args.len() => {
-                primary_base = args[i + 1].clone();
+                gateway_base = args[i + 1].clone();
                 i += 2;
             }
             "--enforce-cf-pages-limit" => {
@@ -249,7 +249,7 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
     let tag = release_tag
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("v{canonical_ver}"));
-    let clean_primary_base = normalize_https_base_url(&primary_base)?;
+    let gateway = normalize_https_base_url(&gateway_base)?;
 
     let final_notes = if let Some(nf) = notes_file {
         fs::read_to_string(&nf)
@@ -273,7 +273,7 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
             .ok_or_else(|| anyhow!("无法提取产物文件名: {}", file_path.display()))?
             .to_string();
         let (digest, size) = hash_file_sha256_and_size(file_path)?;
-        let mut include_primary_url = true;
+        let mut include_gateway_url = true;
         if size > CLOUDFLARE_PAGES_MAX_ASSET_BYTES {
             if enforce_cf_pages_limit {
                 bail!(
@@ -284,7 +284,7 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
                     github_repo.is_some(),
                     "平台 {platform} 产物 {artifact} 体积为 {size} bytes，超出 Cloudflare Pages 单文件 25 MiB 上限且未配置 --github-repo 兜底仓库"
                 );
-                include_primary_url = false;
+                include_gateway_url = false;
                 eprintln!(
                     "警告: 平台 {platform} 产物 {artifact} 体积 ({size} bytes) 超出 Cloudflare Pages 单文件 25 MiB 上限，已从 latest.json 省略 Pages 链接并直连 GitHub Releases 兜底源"
                 );
@@ -293,13 +293,13 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
         let sha_hex = hex_encode_lower(&digest);
 
         let mut urls = Vec::with_capacity(2);
-        if include_primary_url {
-            urls.push(format!("{clean_primary_base}/releases/{tag}/{artifact}"));
-        }
         if let Some(ref repo) = github_repo {
             urls.push(format!(
                 "https://github.com/{repo}/releases/download/{tag}/{artifact}"
             ));
+        }
+        if include_gateway_url {
+            urls.push(format!("{gateway}/releases/{tag}/{artifact}"));
         }
 
         assets.push(UnsignedAssetInput {

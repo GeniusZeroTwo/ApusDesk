@@ -1,6 +1,6 @@
 //! `zerotwo-update`: Post-Quantum (NIST FIPS 204 ML-DSA-65) signed binary hot-updater
-//! with the GitHub Releases gateway (`https://dl.alienware.eu.org`) as the primary source,
-//! optional preferred CNAME mirror, GitHub Releases multi-source fallback, anti-downgrade /
+//! with direct GitHub Releases downloads, optional preferred CNAME mirror,
+//! `https://dl.alienware.eu.org` gateway fallback, anti-downgrade /
 //! anti-rollback enforcement, and atomic cross-platform self-replacement (macOS `.app` & Windows `.exe`).
 
 pub mod crypto;

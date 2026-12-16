@@ -37,7 +37,7 @@ enum CliKillSwitchAction {
 
 #[derive(Debug, Subcommand)]
 enum UpdateCommands {
-    /// Check Cloudflare Pages (`dl.alienware.eu.org`) / GitHub Releases for a newer PQ-signed ApusDesk release.
+    /// Check GitHub Releases for signed updates, falling back to dl.alienware.eu.org.
     Check {
         #[arg(long)]
         mirror: Option<String>,

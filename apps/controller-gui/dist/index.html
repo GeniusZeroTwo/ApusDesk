@@ -439,9 +439,9 @@
           <div class="card-head compact">
             <div>
               <h2>软件热更新（ML-DSA-65 后量子签名校验）</h2>
-              <p class="card-sub">默认通过 dl.alienware.eu.org 下载网关获取更新，失败时自动直连 GitHub Releases。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
+              <p class="card-sub">默认直连 GitHub Releases，失败时自动使用 dl.alienware.eu.org 下载网关。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
             </div>
-            <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · dl.alienware.eu.org</span>
+            <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · github.com</span>
           </div>
 
           <div class="form-row">
@@ -478,20 +478,20 @@
           <div class="form-row">
             <div>
               <label class="form-title" for="update-mirror-input">优选下载域名 / CNAME 镜像源（可选）</label>
-              <div class="form-desc">留空使用默认下载网关 https://dl.alienware.eu.org；也可填写自己的 HTTPS 镜像地址。</div>
+              <div class="form-desc">留空直连 GitHub。填写 https://dl.alienware.eu.org 可优先使用官方网关，也可填写自己的 HTTPS 镜像地址。</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input
                 id="update-mirror-input"
                 type="text"
-                placeholder="https://dl.alienware.eu.org（留空使用默认源）"
+                placeholder="留空直连 GitHub Releases"
                 autocomplete="off"
               />
             </div>
           </div>
 
           <div class="mesh-actions-foot">
-            <span id="update-feedback-msg" class="foot-tip">默认使用 dl.alienware.eu.org 下载网关，失败时自动直连 GitHub Releases。</span>
+            <span id="update-feedback-msg" class="foot-tip">已填写的优选域名会优先用于检查更新和下载更新包。</span>
             <div class="hero-foot-btns">
               <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
             </div>

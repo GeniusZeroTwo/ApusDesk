@@ -1,5 +1,5 @@
-//! Multi-source HTTPS hot-update client (Cloudflare Pages custom domain `dl.alienware.eu.org` ->
-//! optional user CNAME mirror -> GitHub Releases fallback) with streaming SHA-256 + NIST FIPS 204
+//! Multi-source HTTPS hot-update client (optional preferred mirror -> GitHub Releases ->
+//! `dl.alienware.eu.org` gateway) with streaming SHA-256 + NIST FIPS 204
 //! ML-DSA-65 verification and anti-rollback state persistence.
 
 use std::fs;
@@ -42,7 +42,7 @@ use crate::installer::atomic_write_json_0600;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedUpdateSettings {
     /// Optional preferred HTTPS CNAME / mirror base URL (e.g. `https://cdn.example.com`).
-    /// When empty, uses `https://dl.alienware.eu.org` primary + GitHub Releases fallback.
+    /// When empty, use GitHub Releases directly unless an environment override is set.
     #[serde(default)]
     pub custom_mirror_base_url: String,
     /// Whether to silently check for updates once after GUI startup.
@@ -234,6 +234,7 @@ pub struct UpdateClientConfig {
     pub current_version: String,
     pub platform_key: String,
     pub trusted_pubkey_b64: String,
+    /// Official gateway for `/latest.json`, used if direct GitHub access fails.
     pub primary_base_url: String,
     pub custom_mirror_base_url: Option<String>,
     pub github_repo: Option<String>,
@@ -245,7 +246,7 @@ pub struct UpdateClientConfig {
 
 impl UpdateClientConfig {
     /// Build production configuration using `env!("CARGO_PKG_VERSION")` (passed by caller),
-    /// compiled-in ML-DSA-65 public key, `https://dl.alienware.eu.org`, and GitHub Releases fallback.
+    /// compiled-in ML-DSA-65 public key, GitHub Releases, and the official gateway.
     pub fn production(current_version: impl Into<String>, config_dir: PathBuf) -> Result<Self> {
         let settings = load_update_settings_in(&config_dir);
         let pubkey = embedded_pq_pubkey_b64()
@@ -254,16 +255,8 @@ impl UpdateClientConfig {
         let platform_key = current_platform_key()
             .ok_or_else(|| anyhow!("当前操作系统/架构暂不支持内置二进制热更新"))?
             .to_string();
-        let env_base = std::env::var("APUSDESK_UPDATE_BASE_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let primary_base_url = match env_base {
-            Some(raw) => normalize_https_base_url(&raw)?,
-            None => DEFAULT_UPDATE_BASE_URL.to_string(),
-        };
         let custom_mirror_base_url = if settings.custom_mirror_base_url.trim().is_empty() {
-            None
+            Self::environment_mirror()?
         } else {
             Some(normalize_https_base_url(&settings.custom_mirror_base_url)?)
         };
@@ -272,7 +265,7 @@ impl UpdateClientConfig {
             current_version: current_version.into(),
             platform_key,
             trusted_pubkey_b64: pubkey,
-            primary_base_url,
+            primary_base_url: DEFAULT_UPDATE_BASE_URL.to_string(),
             custom_mirror_base_url,
             github_repo: Some(DEFAULT_GITHUB_REPO.to_string()),
             config_dir,
@@ -280,6 +273,14 @@ impl UpdateClientConfig {
             read_timeout: Duration::from_secs(20),
             allow_loopback_http_for_test: false,
         })
+    }
+
+    pub fn environment_mirror() -> Result<Option<String>> {
+        std::env::var("APUSDESK_UPDATE_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| normalize_https_base_url(&raw))
+            .transpose()
     }
 }
 
@@ -638,8 +639,8 @@ impl HotUpdateClient {
 
     /// Ordered candidate URLs for `latest.json`:
     /// 1. User-configured preferred CNAME / mirror (`{custom}/latest.json`)
-    /// 2. Built-in Cloudflare Pages custom domain (`https://dl.alienware.eu.org/latest.json`)
-    /// 3. GitHub Releases latest fallback (`https://github.com/GeniusZeroTwo/ApusDesk/releases/latest/download/latest.json`)
+    /// 2. GitHub Releases latest signed manifest
+    /// 3. Official gateway's last verified snapshot
     pub fn candidate_manifest_urls(&self) -> Result<Vec<String>> {
         let mut urls = Vec::with_capacity(3);
         let allow_test = self.cfg.allow_loopback_http_for_test;
@@ -648,15 +649,6 @@ impl HotUpdateClient {
             && !mirror.trim().is_empty()
         {
             let base = normalize_base_url_with_test_flag(mirror, allow_test)?;
-            push_unique_url(
-                &mut urls,
-                validate_download_url(&format!("{base}/latest.json"), allow_test)?,
-            );
-        }
-
-        if !self.cfg.primary_base_url.trim().is_empty() {
-            let base =
-                normalize_base_url_with_test_flag(&self.cfg.primary_base_url, allow_test)?;
             push_unique_url(
                 &mut urls,
                 validate_download_url(&format!("{base}/latest.json"), allow_test)?,
@@ -673,13 +665,23 @@ impl HotUpdateClient {
             push_unique_url(&mut urls, validate_download_url(&gh_url, allow_test)?);
         }
 
+        if !self.cfg.primary_base_url.trim().is_empty() {
+            let base =
+                normalize_base_url_with_test_flag(&self.cfg.primary_base_url, allow_test)?;
+            push_unique_url(
+                &mut urls,
+                validate_download_url(&format!("{base}/latest.json"), allow_test)?,
+            );
+        }
+
         ensure!(!urls.is_empty(), "未配置任何可用的版本检查更新源");
         Ok(urls)
     }
 
     /// Ordered candidate download URLs for `asset`:
     /// 1. User-configured preferred CNAME / mirror (`{custom}/releases/v{version}/{artifact}`)
-    /// 2. Signed manifest URLs (`https://dl.alienware.eu.org/...`, then GitHub Releases fallback)
+    /// 2. Direct GitHub release asset for the verified version
+    /// 3. Remaining signed URLs, including the download gateway
     pub fn candidate_asset_urls(
         &self,
         manifest: &UpdateManifest,
@@ -702,20 +704,33 @@ impl HotUpdateClient {
             );
         }
 
-        for u in &asset.urls {
-            push_unique_url(&mut urls, validate_download_url(u, allow_test)?);
-        }
-
         if let Some(ref repo) = self.cfg.github_repo
             && !repo.trim().is_empty()
         {
-            let gh_fallback = format!(
+            let direct = format!(
                 "https://github.com/{}/releases/download/v{}/{}",
                 repo.trim(),
                 manifest.version,
                 asset.artifact
             );
-            push_unique_url(&mut urls, validate_download_url(&gh_fallback, allow_test)?);
+            push_unique_url(&mut urls, validate_download_url(&direct, allow_test)?);
+        }
+
+        // Older manifests list the gateway first. Build a separate ordered
+        // list so the signed transcript remains byte-for-byte unchanged.
+        for u in &asset.urls {
+            push_unique_url(&mut urls, validate_download_url(u, allow_test)?);
+        }
+        // Before the gateway, releases larger than the Pages static limit
+        // could contain only a GitHub URL. They are now streamable too.
+        if self.cfg.github_repo.as_deref() == Some(DEFAULT_GITHUB_REPO)
+            && self.cfg.primary_base_url == DEFAULT_UPDATE_BASE_URL
+        {
+            let gateway = format!(
+                "{DEFAULT_UPDATE_BASE_URL}/releases/v{}/{}",
+                manifest.version, asset.artifact
+            );
+            push_unique_url(&mut urls, validate_download_url(&gateway, allow_test)?);
         }
 
         ensure!(!urls.is_empty(), "没有可用的更新包下载链接");
@@ -1030,11 +1045,7 @@ impl HotUpdateClient {
                                     if has_distinct_custom_and_primary
                                         && custom_manifest_url.as_deref() == Some(url.as_str()) =>
                                 {
-                                    // A user-configured custom mirror returned `remote == current`;
-                                    // still verify against official Cloudflare Pages (`primary_base_url`)
-                                    // so a lagging third-party mirror never hides a newly published release,
-                                    // without forcing mainland China clients to wait on `github.com` once
-                                    // `primary_base_url` confirms `UpToDate`.
+                                    // A stale third-party mirror must not hide a new official release.
                                     custom_up_to_date_fallback =
                                         Some((manifest, remote_ver, disp, url.clone()));
                                 }
@@ -1399,6 +1410,76 @@ impl HotUpdateClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_first_respects_preferred_mirrors_and_legacy_signed_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = UpdateClientConfig::production("0.8.2", dir.path().into()).unwrap();
+        cfg.custom_mirror_base_url = None;
+        let mut client = HotUpdateClient::new(cfg).unwrap();
+        let github = "https://github.com/GeniusZeroTwo/ApusDesk/releases";
+        let direct_manifest = format!("{github}/latest/download/latest.json");
+        let gateway_manifest = format!("{DEFAULT_UPDATE_BASE_URL}/latest.json");
+        let name = "ApusDesk-0.8.3-windows-x64.zip";
+        let direct = format!("{github}/download/v0.8.3/{name}");
+        let gateway = format!("{DEFAULT_UPDATE_BASE_URL}/releases/v0.8.3/{name}");
+        let keys = crate::generate_pq_keypair().unwrap();
+        let (pk, sk) = crate::parse_pq_signing_key(&keys.seed_hex).unwrap();
+        let manifest = UpdateManifest::sign_new(
+            "0.8.3",
+            "2026-12-16T18:42:54Z".into(),
+            String::new(),
+            vec![crate::UnsignedAssetInput {
+                platform: "windows-x64".into(),
+                artifact: name.into(),
+                urls: vec![gateway.clone(), direct.clone()],
+                sha256: crate::sha256_hex(b"zip"),
+                size: 3,
+            }],
+            pk,
+            &sk,
+            false,
+        )
+        .unwrap();
+        let asset = &manifest.platforms["windows-x64"];
+        for (preferred, manifests, assets) in [
+            (
+                None,
+                vec![direct_manifest.clone(), gateway_manifest.clone()],
+                vec![direct.clone(), gateway.clone()],
+            ),
+            (
+                Some("https://mirror.example.org/app/"),
+                vec![
+                    "https://mirror.example.org/app/latest.json".into(),
+                    direct_manifest.clone(),
+                    gateway_manifest.clone(),
+                ],
+                vec![
+                    format!("https://mirror.example.org/app/releases/v0.8.3/{name}"),
+                    direct.clone(),
+                    gateway.clone(),
+                ],
+            ),
+            (
+                Some(DEFAULT_UPDATE_BASE_URL),
+                vec![gateway_manifest, direct_manifest],
+                vec![gateway.clone(), direct.clone()],
+            ),
+        ] {
+            client.cfg.custom_mirror_base_url = preferred.map(str::to_owned);
+            assert_eq!(client.candidate_manifest_urls().unwrap(), manifests);
+            assert_eq!(client.candidate_asset_urls(&manifest, asset).unwrap(), assets);
+        }
+        manifest.verify(&keys.public_key_b64, false).unwrap();
+        client.cfg.custom_mirror_base_url = None;
+        let mut github_only = asset.clone();
+        github_only.urls.remove(0);
+        assert_eq!(
+            client.candidate_asset_urls(&manifest, &github_only).unwrap(),
+            [direct, gateway]
+        );
+    }
 
     #[test]
     fn summarize_probe_failures_handles_spa_html_plus_official_404_vs_corrupt_json() {

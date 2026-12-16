@@ -4676,11 +4676,11 @@
     });
   });
 
-  // ==================== 软件二进制热更新 (GitHub Releases 下载网关 + ML-DSA-65 后量子签名) ====================
+  // ==================== 软件二进制热更新 (GitHub Releases 直连 + ML-DSA-65 后量子签名) ====================
   function hostFromBaseUrl(url) {
-    return String(url || "https://dl.alienware.eu.org")
+    return String(url || "https://github.com")
       .replace(/^https?:\/\//i, "")
-      .split("/")[0] || "dl.alienware.eu.org";
+      .split("/")[0] || "github.com";
   }
 
   function setUpdateFeedback(text, tone = "muted") {
@@ -5079,9 +5079,12 @@
         resetPendingUpdateUi(updated);
       }
       renderUpdateSettingsUi(updated);
-      const srcNote = updated.custom_mirror_base_url
-        ? `优选源 ${updated.custom_mirror_base_url}（自动回退 dl.alienware.eu.org 与 GitHub）`
-        : "默认源 https://dl.alienware.eu.org（自动回退 GitHub Releases）";
+      const preferred = updated.effective_primary_url;
+      const srcNote = preferred === "https://dl.alienware.eu.org"
+        ? "优先使用 dl.alienware.eu.org，失败时直连 GitHub Releases"
+        : updated.custom_mirror_base_url || hostFromBaseUrl(preferred) !== "github.com"
+          ? `优选源 ${preferred} → GitHub Releases → dl.alienware.eu.org`
+          : "默认直连 GitHub Releases，失败时使用 dl.alienware.eu.org";
       setUpdateFeedback(`✓ 热更新配置已保存：${srcNote}`, "ok");
       if (!silentToggle) {
         showNoticeToast("✓ 热更新源配置已保存");

@@ -26,7 +26,7 @@ pub const DEFAULT_R2_UPDATE_BASE_URL: &str = DEFAULT_UPDATE_BASE_URL;
 /// Cloudflare Pages Free single-file asset size ceiling (`25 MiB = 26,214,400 bytes`).
 pub const CLOUDFLARE_PAGES_MAX_ASSET_BYTES: u64 = 25 * 1024 * 1024;
 
-/// GitHub repository (`owner/repo`) used as secondary fallback download source.
+/// GitHub repository (`owner/repo`) used for direct downloads.
 pub const DEFAULT_GITHUB_REPO: &str = "GeniusZeroTwo/ApusDesk";
 
 /// Hard upper bound on any single update archive (`256 MiB`) to prevent disk/memory exhaustion.
@@ -43,7 +43,7 @@ pub const MAX_ASSET_URLS: usize = 16;
 pub struct PlatformUpdateAsset {
     /// Pure basename of the update package (e.g. `ApusDesk-0.8.1-macos-arm64.app.tar.gz` or `ApusDesk-0.8.1-windows-x64.zip`).
     pub artifact: String,
-    /// Ordered HTTPS download URLs (download gateway -> direct GitHub Releases fallback).
+    /// Ordered HTTPS download URLs (GitHub Releases -> download gateway for new releases).
     pub urls: Vec<String>,
     /// 64-char lowercase hex SHA-256 of the exact package bytes.
     pub sha256: String,

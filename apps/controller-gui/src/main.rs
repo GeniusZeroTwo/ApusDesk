@@ -56,7 +56,7 @@ use zerotwo_proto::{
     UniMediaFrame, UniMediaStreamKind, drain_uni_media_stream, seq_is_newer, seq_is_older_or_equal,
 };
 use zerotwo_update::{
-    DEFAULT_UPDATE_BASE_URL, HotUpdateClient, PQ_SIGNATURE_ALGORITHM, PersistedUpdateSettings,
+    DEFAULT_GITHUB_REPO, HotUpdateClient, PQ_SIGNATURE_ALGORITHM, PersistedUpdateSettings,
     UpdateCheckError, UpdateCheckErrorKind, UpdateCheckReport, UpdateClientConfig,
     UpdateProgressEvent, VerifiedPendingUpdate, WAIT_FOR_APUSDESK_PREFIX,
     apply_verified_update_and_spawn, cleanup_stale_update_files, current_platform_key,
@@ -1795,10 +1795,10 @@ fn build_update_settings_payload(settings: &PersistedUpdateSettings) -> UpdateSe
     let fp_short = embedded_pq_pubkey_b64()
         .and_then(|raw| parse_pq_public_key(raw).ok())
         .map(|(_, bytes)| pq_pubkey_fingerprint_hex(&bytes)[..12].to_string());
-    let env_base = std::env::var("APUSDESK_UPDATE_BASE_URL")
+    let default_base = UpdateClientConfig::environment_mirror()
         .ok()
-        .and_then(|s| zerotwo_update::normalize_https_base_url(&s).ok());
-    let default_base = env_base.unwrap_or_else(|| DEFAULT_UPDATE_BASE_URL.to_string());
+        .flatten()
+        .unwrap_or_else(|| format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download"));
     let effective_primary = if !settings.custom_mirror_base_url.trim().is_empty() {
         settings.custom_mirror_base_url.clone()
     } else {
@@ -2017,7 +2017,7 @@ async fn install_app_update(
             .candidate_manifest_urls()
             .ok()
             .and_then(|urls| urls.first().map(|u| url_host_label(u)))
-            .unwrap_or_else(|| "dl.alienware.eu.org".into());
+            .unwrap_or_else(|| "github.com".into());
         let _ = app.emit(
             "apusdesk://update-progress",
             UpdateProgressEvent {
