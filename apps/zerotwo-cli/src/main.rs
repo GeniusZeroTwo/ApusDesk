@@ -23,7 +23,8 @@ use zerotwo_proto::{
     KeyboardCommand, MouseButtonKind, MouseCommand, RpcRequest, RpcResponse, now_unix_ms,
 };
 use zerotwo_update::{
-    HotUpdateClient, UpdateClientConfig, default_update_config_dir, generate_pq_keypair,
+    HotUpdateClient, UpdateCheckError, UpdateCheckErrorKind, UpdateCheckReport, UpdateClientConfig,
+    VerifiedPendingUpdate, default_update_config_dir, generate_pq_keypair,
     normalize_https_base_url,
 };
 
@@ -437,9 +438,13 @@ async fn main() -> Result<()> {
                     if let Some(pk) = pubkey {
                         cfg.trusted_pubkey_b64 = pk;
                     }
+                    let platform = cfg.platform_key.clone();
                     let client = HotUpdateClient::new(cfg)?;
-                    let (report, _) = client.check_for_updates().await?;
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    let out = format_cli_update_check_output(
+                        client.check_for_updates().await,
+                        &platform,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&out)?);
                 }
             }
             return Ok(());
@@ -483,6 +488,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn format_cli_update_check_output(
+    outcome: Result<(UpdateCheckReport, Option<VerifiedPendingUpdate>)>,
+    platform: &str,
+) -> Result<serde_json::Value> {
+    match outcome {
+        Ok((report, _)) => Ok(serde_json::to_value(report)?),
+        Err(err) => {
+            if let Some(uc) = err.downcast_ref::<UpdateCheckError>()
+                && uc.kind == UpdateCheckErrorKind::NoPublishedManifest
+            {
+                let cur_ver = uc
+                    .current_version
+                    .as_deref()
+                    .unwrap_or(env!("CARGO_PKG_VERSION"));
+                return Ok(json!({
+                    "current_version": cur_ver,
+                    "latest_version": null,
+                    "update_available": false,
+                    "manifest_published": false,
+                    "platform": platform,
+                    "message": uc.user_message,
+                }));
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn wait_for_termination_signal() {
@@ -863,5 +896,38 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_update_check_formats_no_published_manifest_as_clean_json_and_fails_on_security() {
+        let no_pub = Err(anyhow::Error::new(UpdateCheckError {
+            kind: UpdateCheckErrorKind::NoPublishedManifest,
+            current_version: Some("0.8.1".into()),
+            user_message: "暂无可用更新，当前已是最新版本 v0.8.1".into(),
+            technical_details: vec![
+                "dl.alienware.eu.org: HTTP 522".into(),
+                "github.com: HTTP 404".into(),
+            ],
+        }));
+        let val = format_cli_update_check_output(no_pub, "macos-arm64")
+            .expect("NoPublishedManifest should exit 0 with clean JSON");
+        assert_eq!(val["current_version"], "0.8.1");
+        assert!(val["latest_version"].is_null());
+        assert_eq!(val["update_available"], false);
+        assert_eq!(val["manifest_published"], false);
+        assert_eq!(val["platform"], "macos-arm64");
+        assert_eq!(val["message"], "暂无可用更新，当前已是最新版本 v0.8.1");
+        assert!(val.get("signature_algorithm").is_none());
+
+        let sec_err = Err(anyhow::Error::new(UpdateCheckError {
+            kind: UpdateCheckErrorKind::SecurityVerificationFailed,
+            current_version: Some("0.8.1".into()),
+            user_message: "更新安全校验未通过（签名校验未通过）".into(),
+            technical_details: vec![],
+        }));
+        assert!(
+            format_cli_update_check_output(sec_err, "macos-arm64").is_err(),
+            "SecurityVerificationFailed must exit non-zero"
+        );
     }
 }

@@ -215,6 +215,44 @@ pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<Str
     ))
 }
 
+/// Validate an HTTP redirect target URL during manifest or package retrieval.
+///
+/// Enforces all scheme (`https://`), credential (`@`), and SSRF / private-network host protections
+/// of [`validate_download_url`], while permitting root-path (`https://host/`) redirects so a CDN
+/// or domain redirecting a missing `/latest.json` to its homepage `/` is classified as an HTML
+/// webpage response rather than a false-positive SSRF security alert.
+pub fn validate_redirect_target_url(raw: &str, allow_loopback_http: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "重定向目标 URL 不能为空");
+    ensure!(
+        !trimmed.bytes().any(|b| b.is_ascii_control() || b == b' '),
+        "重定向目标 URL 包含非法字符"
+    );
+    ensure!(!trimmed.contains('#'), "重定向目标 URL 不能包含 # 片段");
+
+    let (scheme, rest) = if let Some(r) = strip_scheme_ignore_ascii_case(trimmed, "https://") {
+        ("https", r)
+    } else if allow_loopback_http
+        && let Some(r) = strip_scheme_ignore_ascii_case(trimmed, "http://")
+    {
+        ("http", r)
+    } else {
+        bail!("热更新重定向目标必须使用 https:// ({trimmed})");
+    };
+
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+        None => (rest, "/".to_string()),
+    };
+    validate_authority_host(authority, allow_loopback_http && scheme == "http")?;
+    Ok(format!(
+        "{scheme}://{}{}",
+        authority.to_ascii_lowercase(),
+        path_and_query
+    ))
+}
+
 /// Extract a concise display host label (e.g. `dl.alienware.eu.org` or `github.com`) for UI progress.
 pub fn url_host_label(url: &str) -> String {
     let without_scheme = strip_scheme_ignore_ascii_case(url, "https://")

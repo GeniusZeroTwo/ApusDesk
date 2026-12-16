@@ -22,7 +22,7 @@ jobs:
   build-macos:
     name: Build macOS (Apple Silicon arm64)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
@@ -100,7 +100,7 @@ jobs:
   build-windows:
     name: Build Windows (x64 MSVC)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:

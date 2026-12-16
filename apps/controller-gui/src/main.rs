@@ -55,9 +55,10 @@ use zerotwo_proto::{
 };
 use zerotwo_update::{
     DEFAULT_UPDATE_BASE_URL, HotUpdateClient, PQ_SIGNATURE_ALGORITHM, PersistedUpdateSettings,
-    UpdateCheckReport, UpdateClientConfig, UpdateProgressEvent, VerifiedPendingUpdate,
-    WAIT_FOR_APUSDESK_PREFIX, apply_verified_update_and_spawn, cleanup_stale_update_files,
-    current_platform_key, embedded_pq_pubkey_b64, load_update_settings_in, parse_pq_public_key,
+    UpdateCheckError, UpdateCheckErrorKind, UpdateCheckReport, UpdateClientConfig,
+    UpdateProgressEvent, VerifiedPendingUpdate, WAIT_FOR_APUSDESK_PREFIX,
+    apply_verified_update_and_spawn, cleanup_stale_update_files, current_platform_key,
+    embedded_pq_pubkey_b64, load_update_settings_in, parse_pq_public_key,
     pq_pubkey_fingerprint_hex, save_update_settings_in, url_host_label,
     wait_for_previous_instance,
 };
@@ -1624,22 +1625,79 @@ fn set_update_settings(
     Ok(build_update_settings_payload(&saved))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct UpdateCheckCommandError {
+    kind: String,
+    headline: Option<String>,
+    message: String,
+    is_security_alert: bool,
+    clear_pending: bool,
+}
+
+fn build_update_check_command_error(err: &anyhow::Error) -> UpdateCheckCommandError {
+    if let Some(uc_err) = err.downcast_ref::<UpdateCheckError>() {
+        let headline = match uc_err.kind {
+            UpdateCheckErrorKind::NoPublishedManifest => {
+                let ver = uc_err
+                    .current_version
+                    .as_deref()
+                    .unwrap_or(env!("CARGO_PKG_VERSION"));
+                Some(format!("当前已是最新版本 v{ver}"))
+            }
+            _ => None,
+        };
+        let clear_pending = matches!(
+            uc_err.kind,
+            UpdateCheckErrorKind::NoPublishedManifest
+                | UpdateCheckErrorKind::SecurityVerificationFailed
+        );
+        return UpdateCheckCommandError {
+            kind: uc_err.kind.as_str().to_string(),
+            headline,
+            message: uc_err.user_message.clone(),
+            is_security_alert: uc_err.is_security_alert(),
+            clear_pending,
+        };
+    }
+
+    UpdateCheckCommandError {
+        kind: "configuration_error".to_string(),
+        headline: None,
+        message: format!("{err:#}"),
+        is_security_alert: false,
+        clear_pending: false,
+    }
+}
+
 #[tauri::command]
 async fn check_app_update(
     state: State<'_, Arc<ControllerAppState>>,
-) -> Result<UpdateCheckReport, String> {
+) -> Result<UpdateCheckReport, UpdateCheckCommandError> {
     if state.update_busy.load(Ordering::Acquire) {
-        return Err("正在下载并安装热更新，请稍候".into());
+        return Err(UpdateCheckCommandError {
+            kind: "busy".into(),
+            headline: None,
+            message: "正在下载并安装热更新，请稍候".into(),
+            is_security_alert: false,
+            clear_pending: false,
+        });
     }
     let cfg = UpdateClientConfig::production(env!("CARGO_PKG_VERSION"), default_config_dir())
-        .map_err(|e| format!("{e:#}"))?;
-    let client = HotUpdateClient::new(cfg).map_err(|e| format!("{e:#}"))?;
-    let (report, pending) = client
-        .check_for_updates()
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    *state.pending_update.lock() = pending;
-    Ok(report)
+        .map_err(|e| build_update_check_command_error(&e))?;
+    let client = HotUpdateClient::new(cfg).map_err(|e| build_update_check_command_error(&e))?;
+    match client.check_for_updates().await {
+        Ok((report, pending)) => {
+            *state.pending_update.lock() = pending;
+            Ok(report)
+        }
+        Err(err) => {
+            let cmd_err = build_update_check_command_error(&err);
+            if cmd_err.clear_pending {
+                *state.pending_update.lock() = None;
+            }
+            Err(cmd_err)
+        }
+    }
 }
 
 struct ResetBusyGuard<'a>(&'a AtomicBool);
@@ -1650,24 +1708,88 @@ impl Drop for ResetBusyGuard<'_> {
     }
 }
 
+fn is_update_security_error_text(msg: &str) -> bool {
+    [
+        "安全或完整性校验未通过",
+        "签名",
+        "SHA-256",
+        "回滚",
+        "防降级",
+        "公钥指纹",
+        "篡改",
+        "拦截不安全的重定向",
+        "体积过大",
+        "超出最大体积限制",
+        "超出签名清单上限",
+        "超出安全上限",
+        "字节大小不匹配",
+        "不支持的签名算法",
+        "schema_version",
+        "逃逸",
+        "非法路径",
+    ]
+    .iter()
+    .any(|kw| msg.contains(kw))
+}
+
+fn build_install_update_command_error(err: &anyhow::Error) -> UpdateCheckCommandError {
+    if err.downcast_ref::<UpdateCheckError>().is_some() {
+        return build_update_check_command_error(err);
+    }
+
+    let message = format!("{err:#}");
+    if is_update_security_error_text(&message) {
+        return UpdateCheckCommandError {
+            kind: UpdateCheckErrorKind::SecurityVerificationFailed
+                .as_str()
+                .to_string(),
+            headline: None,
+            message,
+            is_security_alert: true,
+            clear_pending: true,
+        };
+    }
+
+    let kind = if message.contains("正在同步或下载源暂不可用") {
+        UpdateCheckErrorKind::ServiceUnavailable.as_str()
+    } else if message.contains("网络连接中断或超时") {
+        UpdateCheckErrorKind::NetworkUnreachable.as_str()
+    } else {
+        "install_operational_error"
+    };
+    UpdateCheckCommandError {
+        kind: kind.to_string(),
+        headline: None,
+        message,
+        is_security_alert: false,
+        clear_pending: false,
+    }
+}
+
 #[tauri::command]
 async fn install_app_update(
     app: AppHandle,
     state: State<'_, Arc<ControllerAppState>>,
-) -> Result<(), String> {
+) -> Result<(), UpdateCheckCommandError> {
     if state
         .update_busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Err("正在执行热更新下载与安装，请勿重复点击".into());
+        return Err(UpdateCheckCommandError {
+            kind: "busy".into(),
+            headline: None,
+            message: "正在执行热更新下载与安装，请勿重复点击".into(),
+            is_security_alert: false,
+            clear_pending: false,
+        });
     }
     let _busy_guard = ResetBusyGuard(&state.update_busy);
 
     let cfg_dir = default_config_dir();
     let cfg = UpdateClientConfig::production(env!("CARGO_PKG_VERSION"), cfg_dir.clone())
-        .map_err(|e| format!("{e:#}"))?;
-    let client = HotUpdateClient::new(cfg).map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| build_install_update_command_error(&e))?;
+    let client = HotUpdateClient::new(cfg).map_err(|e| build_install_update_command_error(&e))?;
 
     let pending = if let Some(cached) = state.pending_update.lock().clone() {
         cached
@@ -1688,11 +1810,23 @@ async fn install_app_update(
                 message: "正在拉取并校验后量子签名版本清单...".into(),
             },
         );
-        let (_, fresh_pending) = client
-            .check_for_updates()
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        let p = fresh_pending.ok_or_else(|| "当前已是最新版本，无需热更新".to_string())?;
+        let (_, fresh_pending) = client.check_for_updates().await.map_err(|e| {
+            let cmd_err = build_install_update_command_error(&e);
+            if cmd_err.clear_pending {
+                *state.pending_update.lock() = None;
+            }
+            cmd_err
+        })?;
+        let Some(p) = fresh_pending else {
+            *state.pending_update.lock() = None;
+            return Err(UpdateCheckCommandError {
+                kind: UpdateCheckErrorKind::NoPublishedManifest.as_str().into(),
+                headline: Some(format!("当前已是最新版本 v{}", env!("CARGO_PKG_VERSION"))),
+                message: "当前已是最新版本，无需热更新".into(),
+                is_security_alert: false,
+                clear_pending: true,
+            });
+        };
         *state.pending_update.lock() = Some(p.clone());
         p
     };
@@ -1711,7 +1845,11 @@ async fn install_app_update(
         .await
         .map_err(|e| {
             let _ = fs::remove_dir_all(&stage_dir);
-            format!("{e:#}")
+            let cmd_err = build_install_update_command_error(&e);
+            if cmd_err.clear_pending {
+                *state.pending_update.lock() = None;
+            }
+            cmd_err
         })?;
 
     let _ = app.emit(
@@ -1743,11 +1881,21 @@ async fn install_app_update(
         )
     })
     .await
-    .map_err(|e| format!("热更新安装任务异常终止: {e}"))?;
+    .map_err(|e| UpdateCheckCommandError {
+        kind: "install_operational_error".into(),
+        headline: None,
+        message: format!("热更新安装任务异常终止: {e}"),
+        is_security_alert: false,
+        clear_pending: false,
+    })?;
 
     if let Err(e) = apply_res {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err(format!("{e:#}"));
+        let cmd_err = build_install_update_command_error(&e);
+        if cmd_err.clear_pending {
+            *state.pending_update.lock() = None;
+        }
+        return Err(cmd_err);
     }
 
     let _ = app.emit(
@@ -4807,5 +4955,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_check_command_error_maps_benign_and_security_kinds_accurately() {
+        let no_pub = anyhow::Error::new(UpdateCheckError {
+            kind: UpdateCheckErrorKind::NoPublishedManifest,
+            current_version: Some("0.8.1".into()),
+            user_message: "暂无可用更新，当前已是最新版本 v0.8.1".into(),
+            technical_details: vec![
+                "dl.alienware.eu.org: HTTP 522".into(),
+                "github.com: HTTP 404".into(),
+            ],
+        });
+        let mapped_no_pub = build_update_check_command_error(&no_pub);
+        assert_eq!(mapped_no_pub.kind, "no_published_manifest");
+        assert_eq!(
+            mapped_no_pub.headline.as_deref(),
+            Some("当前已是最新版本 v0.8.1")
+        );
+        assert_eq!(mapped_no_pub.message, "暂无可用更新，当前已是最新版本 v0.8.1");
+        assert!(!mapped_no_pub.is_security_alert);
+        assert!(mapped_no_pub.clear_pending);
+
+        let svc_unavail = anyhow::Error::new(UpdateCheckError {
+            kind: UpdateCheckErrorKind::ServiceUnavailable,
+            current_version: Some("0.8.1".into()),
+            user_message: "暂无可用更新（更新源正在同步或暂不可用，请稍后再试）".into(),
+            technical_details: vec!["dl.alienware.eu.org: HTTP 522".into()],
+        });
+        let mapped_svc = build_update_check_command_error(&svc_unavail);
+        assert_eq!(mapped_svc.kind, "service_unavailable");
+        assert_eq!(mapped_svc.headline, None);
+        assert!(!mapped_svc.is_security_alert);
+        assert!(!mapped_svc.clear_pending);
+
+        let sec_err = anyhow::Error::new(UpdateCheckError {
+            kind: UpdateCheckErrorKind::SecurityVerificationFailed,
+            current_version: Some("0.8.1".into()),
+            user_message: "更新安全校验未通过（dl.alienware.eu.org：签名校验未通过）".into(),
+            technical_details: vec!["dl.alienware.eu.org: 签名校验未通过".into()],
+        });
+        let mapped_sec = build_update_check_command_error(&sec_err);
+        assert_eq!(mapped_sec.kind, "security_verification_failed");
+        assert_eq!(mapped_sec.headline, None);
+        assert!(mapped_sec.is_security_alert);
+        assert!(mapped_sec.clear_pending);
+
+        // Install error mapping: transient download sync vs genuine SHA-256 / signature failure
+        let inst_sync = anyhow::anyhow!("更新包文件正在同步或下载源暂不可用，请稍后再试");
+        let mapped_inst_sync = build_install_update_command_error(&inst_sync);
+        assert_eq!(mapped_inst_sync.kind, "service_unavailable");
+        assert!(!mapped_inst_sync.is_security_alert);
+        assert!(!mapped_inst_sync.clear_pending);
+
+        let inst_tamper = anyhow::anyhow!(
+            "更新包安全或完整性校验未通过（已拒绝安装）：127.0.0.1: 更新包 SHA-256 完整性校验失败"
+        );
+        let mapped_inst_tamper = build_install_update_command_error(&inst_tamper);
+        assert_eq!(mapped_inst_tamper.kind, "security_verification_failed");
+        assert!(mapped_inst_tamper.is_security_alert);
+        assert!(mapped_inst_tamper.clear_pending);
     }
 }

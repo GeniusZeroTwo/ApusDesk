@@ -30,14 +30,15 @@ pub use manifest::{
 };
 pub use url_guard::{
     is_forbidden_ip, normalize_base_url_with_test_flag, normalize_https_base_url, url_host_label,
-    validate_download_url,
+    validate_download_url, validate_redirect_target_url,
 };
 
 #[cfg(feature = "client")]
 pub use client::{
-    HotUpdateClient, PersistedUpdateSettings, PersistedUpdateState, UpdateCheckReport,
-    UpdateClientConfig, UpdateProgressEvent, VerifiedPendingUpdate, load_update_settings_in,
-    load_update_state_in, save_update_settings_in, save_update_state_in,
+    HotUpdateClient, PersistedUpdateSettings, PersistedUpdateState, UpdateCheckError,
+    UpdateCheckErrorKind, UpdateCheckReport, UpdateClientConfig, UpdateProgressEvent,
+    VerifiedPendingUpdate, load_update_settings_in, load_update_state_in, save_update_settings_in,
+    save_update_state_in,
 };
 #[cfg(feature = "installer")]
 pub use installer::{
@@ -1906,5 +1907,497 @@ mod tests {
         t_bomb.abort();
         t_lag.abort();
         t_pages.abort();
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn friendly_no_update_messages_and_strict_security_alert_separation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let trusted_keys = generate_pq_keypair().unwrap();
+        let (trusted_pk, trusted_sk) = parse_pq_signing_key(&trusted_keys.seed_hex).unwrap();
+        let attacker_keys = generate_pq_keypair().unwrap();
+        let (attacker_pk, attacker_sk) = parse_pq_signing_key(&attacker_keys.seed_hex).unwrap();
+        let platform = current_platform_key().unwrap_or("macos-arm64").to_string();
+
+        // Helper to spawn a persistent mock HTTP server returning a fixed response.
+        async fn spawn_fixed_http_server(raw_response: Vec<u8>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&raw_response).await;
+                }
+            });
+            (addr, handle)
+        }
+
+        let (a_522, t_522) = spawn_fixed_http_server(
+            b"HTTP/1.1 522 Connection Timed Out\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        let (a_404, t_404) = spawn_fixed_http_server(
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                .to_vec(),
+        )
+        .await;
+        let (a_html, t_html) = spawn_fixed_http_server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\nConnection: close\r\n\r\n<!doctype html><html></html>\n"
+                .to_vec(),
+        )
+        .await;
+        let (a_ssrf, t_ssrf) = spawn_fixed_http_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+
+        let forged_manifest = UpdateManifest::sign_new(
+            "0.8.9",
+            "2026-12-16T08:00:00Z".into(),
+            "forged key".into(),
+            vec![UnsignedAssetInput {
+                platform: platform.clone(),
+                artifact: "ApusDesk-0.8.9.bin".into(),
+                urls: vec![format!("http://{a_404}/ApusDesk-0.8.9.bin")],
+                sha256: sha256_hex(b"abc"),
+                size: 3,
+            }],
+            attacker_pk,
+            &attacker_sk,
+            true,
+        )
+        .unwrap();
+        let forged_json = serde_json::to_vec(&forged_manifest).unwrap();
+        let mut forged_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            forged_json.len()
+        )
+        .into_bytes();
+        forged_resp.extend_from_slice(&forged_json);
+        let (a_forged, t_forged) = spawn_fixed_http_server(forged_resp).await;
+
+        let old_signed = UpdateManifest::sign_new(
+            "0.8.1",
+            "2026-12-16T08:00:00Z".into(),
+            "old genuine release".into(),
+            vec![UnsignedAssetInput {
+                platform: platform.clone(),
+                artifact: "ApusDesk-0.8.1.bin".into(),
+                urls: vec![format!("http://{a_404}/ApusDesk-0.8.1.bin")],
+                sha256: sha256_hex(b"abc"),
+                size: 3,
+            }],
+            trusted_pk,
+            &trusted_sk,
+            true,
+        )
+        .unwrap();
+        let old_json = serde_json::to_vec(&old_signed).unwrap();
+        let mut old_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            old_json.len()
+        )
+        .into_bytes();
+        old_resp.extend_from_slice(&old_json);
+        let (a_old_signed, t_old_signed) = spawn_fixed_http_server(old_resp).await;
+
+        // Grab a guaranteed-closed loopback port for pure transport failure testing.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_closed = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let temp_cfg = tempfile::tempdir().unwrap();
+
+        // 1. Upstream HTTP 522 + official HTTP 404 (undeployed release manifest):
+        //    Must yield friendly `NoPublishedManifest` ("暂无可用更新，当前已是最新版本 v0.8.1"),
+        //    never dump raw HTTP 522/404 in user_message, and never touch highest_seen_version.
+        let c_no_rel = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "v0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_404}"),
+            custom_mirror_base_url: Some(format!("http://{a_522}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_no_rel = c_no_rel.check_for_updates().await.unwrap_err();
+        let uc_no_rel = err_no_rel.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_no_rel.kind, UpdateCheckErrorKind::NoPublishedManifest);
+        assert!(!uc_no_rel.is_security_alert());
+        assert_eq!(uc_no_rel.user_message, "暂无可用更新，当前已是最新版本 v0.8.1");
+        assert!(!uc_no_rel.user_message.contains("HTTP"));
+        assert_eq!(uc_no_rel.technical_details.len(), 2);
+        assert!(uc_no_rel.technical_details[0].contains("HTTP 522"));
+        assert!(uc_no_rel.technical_details[1].contains("HTTP 404"));
+        assert_eq!(
+            load_update_state_in(temp_cfg.path()).highest_seen_version,
+            None,
+            "404 must not write update_state.json"
+        );
+
+        // 2. Only custom mirror returned 404 while official primary returned 522:
+        //    Must NOT claim official channel confirmed latest; classifies as `ServiceUnavailable`.
+        let c_custom_404 = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_522}"),
+            custom_mirror_base_url: Some(format!("http://{a_404}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_c404 = c_custom_404.check_for_updates().await.unwrap_err();
+        let uc_c404 = err_c404.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_c404.kind, UpdateCheckErrorKind::ServiceUnavailable);
+        assert!(!uc_c404.is_security_alert());
+        assert!(uc_c404.user_message.contains("优选镜像源"));
+
+        // 3. HTTP 522 + offline connection failure (e.g. Pages syncing while GitHub unreachable):
+        //    Must classify as friendly `ServiceUnavailable` without raw HTTP codes.
+        let c_522_offline = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_closed}"),
+            custom_mirror_base_url: Some(format!("http://{a_522}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_522 = c_522_offline.check_for_updates().await.unwrap_err();
+        let uc_522 = err_522.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_522.kind, UpdateCheckErrorKind::ServiceUnavailable);
+        assert!(!uc_522.is_security_alert());
+        assert_eq!(
+            uc_522.user_message,
+            "暂无可用更新（更新源正在同步或暂不可用，请稍后再试）"
+        );
+
+        // 4. Pure network offline (all sources connection-refused):
+        let c_offline = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_closed}"),
+            custom_mirror_base_url: None,
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_off = c_offline.check_for_updates().await.unwrap_err();
+        let uc_off = err_off.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_off.kind, UpdateCheckErrorKind::NetworkUnreachable);
+        assert!(!uc_off.is_security_alert());
+        assert_eq!(uc_off.user_message, "暂时无法连接更新服务器，请检查网络后重试");
+
+        // 5. 200 OK HTML webpage instead of JSON manifest:
+        let c_html = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_html}"),
+            custom_mirror_base_url: None,
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_html = c_html.check_for_updates().await.unwrap_err();
+        let uc_html = err_html.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_html.kind, UpdateCheckErrorKind::InvalidManifestResponse);
+        assert!(!uc_html.is_security_alert());
+        assert!(uc_html.user_message.contains("网页内容"));
+        assert!(!uc_html.user_message.contains("column"));
+
+        // 6. Anti-rollback consistency when `highest_seen > current` and server returns 404:
+        //    Must NOT falsely claim v0.8.0 is the latest version when v0.8.2 was previously verified!
+        save_update_state_in(
+            temp_cfg.path(),
+            &PersistedUpdateState {
+                highest_seen_version: Some("0.8.2".into()),
+                last_checked_unix_ms: 123,
+            },
+        )
+        .unwrap();
+        let c_prior_higher = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.0".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_404}"),
+            custom_mirror_base_url: None,
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_prior = c_prior_higher.check_for_updates().await.unwrap_err();
+        let uc_prior = err_prior.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_prior.kind, UpdateCheckErrorKind::ServiceUnavailable);
+        assert!(uc_prior.user_message.contains("v0.8.2"));
+        assert!(!uc_prior.user_message.contains("当前已是最新版本"));
+
+        // 7. CRITICAL SECURITY INVARIANTS: Forged signature, rollback attack, or SSRF redirect on
+        //    Source 1 MUST NEVER be masked as "暂无可用更新" by an HTTP 404 on fallback Source 2!
+        for (evil_addr, expected_keyword) in [
+            (a_forged, "签名校验未通过"),
+            (a_old_signed, "版本回滚"),
+            (a_ssrf, "拦截不安全的重定向目标"),
+        ] {
+            let c_sec = HotUpdateClient::new(UpdateClientConfig {
+                current_version: "0.8.0".into(),
+                platform_key: platform.clone(),
+                trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+                primary_base_url: format!("http://{a_404}"),
+                custom_mirror_base_url: Some(format!("http://{evil_addr}")),
+                github_repo: None,
+                config_dir: temp_cfg.path().to_path_buf(),
+                connect_timeout: std::time::Duration::from_secs(1),
+                read_timeout: std::time::Duration::from_secs(2),
+                allow_loopback_http_for_test: true,
+            })
+            .unwrap();
+            let err_sec = c_sec.check_for_updates().await.unwrap_err();
+            let uc_sec = err_sec.downcast_ref::<UpdateCheckError>().unwrap();
+            assert_eq!(
+                uc_sec.kind,
+                UpdateCheckErrorKind::SecurityVerificationFailed,
+                "security error `{expected_keyword}` must NOT be hidden by fallback 404: {uc_sec:?}"
+            );
+            assert!(uc_sec.is_security_alert());
+            assert!(
+                uc_sec.user_message.contains(expected_keyword),
+                "expected `{expected_keyword}` in `{}`",
+                uc_sec.user_message
+            );
+        }
+
+        // 8. Empty public key returns clean `ConfigurationError`:
+        let c_nopk = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: String::new(),
+            primary_base_url: format!("http://{a_404}"),
+            custom_mirror_base_url: None,
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_nopk = c_nopk.check_for_updates().await.unwrap_err();
+        let uc_nopk = err_nopk.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_nopk.kind, UpdateCheckErrorKind::ConfigurationError);
+        assert!(!uc_nopk.is_security_alert());
+
+        // Reset anti-rollback state to clean baseline for remaining scenarios.
+        save_update_state_in(
+            temp_cfg.path(),
+            &PersistedUpdateState {
+                highest_seen_version: None,
+                last_checked_unix_ms: 0,
+            },
+        )
+        .unwrap();
+
+        // 9. Root homepage redirect (`302 -> Location: http://{host}/` serving HTML) and
+        //    benign redirect loop (`>6` hops on valid host) MUST NOT fire false-positive
+        //    red SSRF security alerts!
+        let l_root_redir = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_root_redir = l_root_redir.local_addr().unwrap();
+        let t_root_redir = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_root_redir.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("GET /latest.json") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{a_root_redir}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\nConnection: close\r\n\r\n<!doctype html><html></html>\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let l_loop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_loop = l_loop.local_addr().unwrap();
+        let t_loop = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_loop.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{a_loop}/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 9a. Homepage redirect (`/` -> HTML) alone classifies as `InvalidManifestResponse` (NOT security alert!)
+        let c_root_redir = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_root_redir}"),
+            custom_mirror_base_url: None,
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_root = c_root_redir.check_for_updates().await.unwrap_err();
+        let uc_root = err_root.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_root.kind, UpdateCheckErrorKind::InvalidManifestResponse);
+        assert!(
+            !uc_root.is_security_alert(),
+            "homepage `/` redirect must NOT trigger SSRF security alert: {uc_root:?}"
+        );
+
+        // 9b. Redirect loop (>6 hops) on custom mirror + official 404 yields `NoPublishedManifest` (NOT security alert!)
+        let c_loop_plus_404 = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_404}"),
+            custom_mirror_base_url: Some(format!("http://{a_loop}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_loop = c_loop_plus_404.check_for_updates().await.unwrap_err();
+        let uc_loop = err_loop.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(uc_loop.kind, UpdateCheckErrorKind::NoPublishedManifest);
+        assert!(!uc_loop.is_security_alert());
+
+        // 10. Misconfigured user custom mirror returning HTML `200 OK` + official `404`
+        //     surfaces `InvalidManifestResponse` pointing out `优选镜像源`!
+        let c_bad_custom_html = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_404}"),
+            custom_mirror_base_url: Some(format!("http://{a_html}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_bad_custom = c_bad_custom_html.check_for_updates().await.unwrap_err();
+        let uc_bad_custom = err_bad_custom.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(
+            uc_bad_custom.kind,
+            UpdateCheckErrorKind::InvalidManifestResponse
+        );
+        assert!(uc_bad_custom.user_message.contains("优选镜像源"));
+
+        // 11. Lagging custom mirror (`UpToDate` v0.8.1) + official primary returning forged signature:
+        //     MUST NOT allow the lagging custom mirror to mask an active attack on the official channel!
+        let c_lag_vs_forged_official = HotUpdateClient::new(UpdateClientConfig {
+            current_version: "0.8.1".into(),
+            platform_key: platform.clone(),
+            trusted_pubkey_b64: trusted_keys.public_key_b64.clone(),
+            primary_base_url: format!("http://{a_forged}"),
+            custom_mirror_base_url: Some(format!("http://{a_old_signed}")),
+            github_repo: None,
+            config_dir: temp_cfg.path().to_path_buf(),
+            connect_timeout: std::time::Duration::from_secs(1),
+            read_timeout: std::time::Duration::from_secs(2),
+            allow_loopback_http_for_test: true,
+        })
+        .unwrap();
+        let err_lag_forged = c_lag_vs_forged_official
+            .check_for_updates()
+            .await
+            .unwrap_err();
+        let uc_lag_forged = err_lag_forged.downcast_ref::<UpdateCheckError>().unwrap();
+        assert_eq!(
+            uc_lag_forged.kind,
+            UpdateCheckErrorKind::SecurityVerificationFailed
+        );
+        assert!(uc_lag_forged.is_security_alert());
+
+        // 12. Asset download failure when all mirrors simply return HTTP 522 / HTTP 404 (zero tamper)
+        //     produces clean sync/unavailable wording without falsely claiming signature failure.
+        let (clean_pk, clean_sk) = parse_pq_signing_key(&trusted_keys.seed_hex).unwrap();
+        let clean_manifest = UpdateManifest::sign_new(
+            "0.8.2",
+            "2026-12-16T09:00:00Z".into(),
+            "syncing assets".into(),
+            vec![UnsignedAssetInput {
+                platform: platform.clone(),
+                artifact: "ApusDesk-0.8.2.bin".into(),
+                urls: vec![
+                    format!("http://{a_522}/releases/v0.8.2/ApusDesk-0.8.2.bin"),
+                    format!("http://{a_404}/releases/v0.8.2/ApusDesk-0.8.2.bin"),
+                ],
+                sha256: sha256_hex(b"abcd"),
+                size: 4,
+            }],
+            clean_pk,
+            &clean_sk,
+            true,
+        )
+        .unwrap();
+        let pending_sync = VerifiedPendingUpdate {
+            asset: clean_manifest.platforms.get(&platform).unwrap().clone(),
+            manifest: clean_manifest,
+            platform_key: platform,
+            manifest_source_url: format!("http://{a_404}/latest.json"),
+        };
+        let dl_sync_err = c_no_rel
+            .download_verified_asset(&pending_sync, &temp_cfg.path().join("sync_stage"), |_| {})
+            .await
+            .unwrap_err();
+        let dl_sync_msg = format!("{dl_sync_err:#}");
+        assert_eq!(
+            dl_sync_msg,
+            "更新包文件正在同步或下载源暂不可用，请稍后再试"
+        );
+        assert!(!dl_sync_msg.contains("签名"));
+        assert!(!dl_sync_msg.contains("HTTP"));
+
+        t_522.abort();
+        t_404.abort();
+        t_html.abort();
+        t_ssrf.abort();
+        t_forged.abort();
+        t_old_signed.abort();
+        t_root_redir.abort();
+        t_loop.abort();
     }
 }
