@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 
 VERSION="$(grep -m1 '^version = "' "$ROOT_DIR/Cargo.toml" | cut -d'"' -f2 || true)"
 if [[ -z "$VERSION" ]]; then
-  VERSION="0.8.3"
+  VERSION="0.8.4"
 fi
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
