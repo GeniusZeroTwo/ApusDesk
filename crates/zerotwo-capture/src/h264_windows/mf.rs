@@ -187,9 +187,7 @@ impl HardwareVideoEncoder for Encoder {
             (64..=7680).contains(&w) && (64..=7680).contains(&h) && (w | h) & 1 == 0,
             "NV12 requires even desktop dimensions"
         );
-        let bitrate = (w * h * 10)
-            .clamp(3_500_000, 28_000_000)
-            .min(self.cap.unwrap_or(u32::MAX));
+        let bitrate = crate::h264::encoder_bitrate(w, h, self.cap);
         let (reply, rx) = mpsc::sync_channel(1);
         let job = Request {
             image: image.clone(),

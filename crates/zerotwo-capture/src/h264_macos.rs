@@ -266,15 +266,6 @@ impl VideoToolboxH264Encoder {
         })
     }
 
-    fn desired_bitrate_bps(&self, width: u32, height: u32) -> u32 {
-        let pixels = u64::from(width) * u64::from(height);
-        let uncapped = (pixels * 10).clamp(3_500_000, 28_000_000) as u32;
-        match self.max_bitrate_cap_bps {
-            Some(cap) => uncapped.min(cap).max(450_000),
-            None => uncapped,
-        }
-    }
-
     fn apply_dynamic_rate_properties(
         &mut self,
         session: VTCompressionSessionRef,
@@ -284,7 +275,7 @@ impl VideoToolboxH264Encoder {
         if session.is_null() {
             return;
         }
-        let target_bps = self.desired_bitrate_bps(width, height);
+        let target_bps = crate::h264::encoder_bitrate(width, height, self.max_bitrate_cap_bps);
         if self.applied_bitrate_bps == target_bps {
             return;
         }

@@ -861,7 +861,12 @@ impl AgentCore {
 
                         let mut enc_guard = enc_slot.lock();
                         if let Some(enc) = enc_guard.as_mut() {
-                            enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
+                            let (w, h) = resized_rgba.dimensions();
+                            let ceiling =
+                                zerotwo_capture::h264::desktop_bitrate_ceiling(w, h, spec.quality);
+                            enc.set_max_bitrate_bps(Some(
+                                policy.h264_max_bitrate_bps.unwrap_or(ceiling).min(ceiling),
+                            ));
                             if force_idr {
                                 enc.force_keyframe();
                             }
@@ -2310,6 +2315,7 @@ pub fn apply_congestion_and_bdp_to_policy(
 ///   hits the floor while congestion persists.
 #[derive(Debug, Clone)]
 pub struct H264RateController {
+    quality: u8,
     applied_bps: Option<u32>,
     smoothed_bps: f64,
     last_updated_at: Option<Instant>,
@@ -2321,6 +2327,7 @@ pub struct H264RateController {
 impl Default for H264RateController {
     fn default() -> Self {
         Self {
+            quality: 82,
             applied_bps: None,
             smoothed_bps: 0.0,
             last_updated_at: None,
@@ -2336,10 +2343,25 @@ impl H264RateController {
     pub const DEADBAND_PCT: u64 = 15;
 
     pub fn bitrate_bounds(width: u32, height: u32) -> (u32, u32) {
+        Self::quality_bounds(width, height, 82)
+    }
+
+    fn quality_bounds(width: u32, height: u32, quality: u8) -> (u32, u32) {
         let pixels = u64::from(width.max(320)) * u64::from(height.max(240));
         let floor = (pixels * 3 / 4).clamp(600_000, 2_500_000) as u32;
-        let ceiling = (pixels * 12).clamp(4_000_000, 32_000_000) as u32;
+        let ceiling = zerotwo_capture::h264::desktop_bitrate_ceiling(width, height, quality);
         (floor, ceiling)
+    }
+
+    fn set_quality(&mut self, quality: u8) {
+        if self.quality != quality {
+            // Apply explicit preset changes to the very next keyframe, even
+            // when the previous rate is still inside the 400 ms deadband.
+            *self = Self {
+                quality,
+                ..Self::default()
+            };
+        }
     }
 
     pub fn resolution_cap(&self) -> u32 {
@@ -2357,7 +2379,7 @@ impl H264RateController {
         height: u32,
         snap: CongestionSnapshot,
     ) -> Option<u32> {
-        let (floor, ceiling) = Self::bitrate_bounds(width, height);
+        let (floor, ceiling) = Self::quality_bounds(width, height, self.quality);
         let rtt_secs = snap.rtt.as_secs_f64().max(0.004);
         let raw_bdp_bps = if snap.cwnd > 0 {
             ((snap.cwnd as f64 * 8.0) / rtt_secs) * 0.85
@@ -2388,7 +2410,7 @@ impl H264RateController {
             candidate = ceiling;
         }
 
-        match self.applied_bps {
+        match self.applied_bps.filter(|prev| *prev <= ceiling) {
             None => {
                 self.applied_bps = Some(candidate);
                 self.last_updated_at = Some(now);
@@ -2829,7 +2851,7 @@ struct EncodeWorkerJob {
     spec: LiveStreamSpec,
     policy: AdaptiveMediaPolicy,
     force_idr: bool,
-    settled: bool,
+    settled_for: Duration,
     cur_pending_sharpen: u64,
     cur_h264_p: u8,
     next_fid: u32,
@@ -2903,6 +2925,9 @@ async fn run_overlapped_uni_media_pipeline(
     let idle_streak = Arc::new(AtomicU32::new(0));
     let motion_limit = Arc::new(AtomicU32::new(u32::MAX));
     let h264_dim_cap = Arc::new(AtomicU32::new(u32::MAX));
+    // Keep RTT-based previews for software codecs during motion. Once the
+    // connection drains, the still desktop can use the requested resolution.
+    let still_detail = Arc::new(AtomicBool::new(false));
     let shared_effective_fps = Arc::new(AtomicU8::new(initial_spec.fps.clamp(1, 60)));
     let wire_backlog = Arc::new(AtomicU32::new(0));
     let gop_unsent_backlog = Arc::new(AtomicU32::new(0));
@@ -2924,6 +2949,7 @@ async fn run_overlapped_uni_media_pipeline(
     let cap_idle = idle_streak.clone();
     let cap_limit = motion_limit.clone();
     let cap_h264_dim = h264_dim_cap.clone();
+    let cap_detail = still_detail.clone();
     let cap_eff_fps = shared_effective_fps.clone();
     let cap_count = captured.clone();
     let cap_rtt_us = shared_rtt_us.clone();
@@ -2966,6 +2992,10 @@ async fn run_overlapped_uni_media_pipeline(
                     spec.max_dimension
                         .clamp(320, 7680)
                         .min(cap_h264_dim.load(Ordering::Relaxed))
+                } else if spec.quality >= 90 && cap_detail.load(Ordering::Relaxed) {
+                    policy
+                        .effective_max_dimension
+                        .max(spec.max_dimension.min(3840))
                 } else {
                     policy.effective_max_dimension
                 };
@@ -3373,7 +3403,7 @@ async fn run_overlapped_uni_media_pipeline(
                     spec,
                     policy,
                     force_idr,
-                    settled,
+                    settled_for,
                     cur_pending_sharpen,
                     cur_h264_p,
                     next_fid,
@@ -3448,16 +3478,22 @@ async fn run_overlapped_uni_media_pipeline(
                             }
                         }
                         if let Some(enc) = hw_encoder.as_mut() {
-                            enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
-                            let mut next_p = cur_h264_p;
-                            if dirty_mask != 0 {
-                                next_p = 0;
-                            } else if next_p < 3 {
-                                next_p += 1;
+                            // The first three repeats often all run at the initial
+                            // slow-start rate. Allow two more after ABR catches up,
+                            // then stop sending until the desktop changes again.
+                            let max_refinements = if spec.quality >= 90
+                                && settled_for >= H264RateController::MIN_UPDATE_INTERVAL
+                            {
+                                5
                             } else {
+                                3
+                            };
+                            if dirty_mask == 0 && cur_h264_p >= max_refinements {
                                 pixels.recycle();
                                 return Ok(None);
                             }
+                            let next_p = if dirty_mask == 0 { cur_h264_p + 1 } else { 0 };
+                            enc.set_max_bitrate_bps(policy.h264_max_bitrate_bps);
                             if is_reset {
                                 enc.force_keyframe();
                             }
@@ -3665,7 +3701,9 @@ async fn run_overlapped_uni_media_pipeline(
                     }
 
                     // Stationary settle pass: upgrade touched tiles to Q96 4:4:4
-                    if cur_pending_sharpen != 0 && settled {
+                    if cur_pending_sharpen != 0
+                        && settled_for >= Duration::from_millis(policy.settle_delay_ms)
+                    {
                         let (batch_mask, remaining_mask) = if policy.sharpen_batch_tiles < 48 {
                             let mut picked = 0u64;
                             let mut count = 0u32;
@@ -3742,6 +3780,7 @@ async fn run_overlapped_uni_media_pipeline(
     let enc_frame_seq = frame_seq;
     let enc_limit = motion_limit.clone();
     let enc_h264_dim = h264_dim_cap.clone();
+    let enc_detail = still_detail.clone();
     let enc_eff_fps = shared_effective_fps.clone();
     let enc_backlog = wire_backlog;
     let enc_gop_unsent = gop_unsent_backlog;
@@ -3753,6 +3792,7 @@ async fn run_overlapped_uni_media_pipeline(
         let mut pending_sharpen_mask: u64 = 0;
         let mut stationary_h264_pframes: u8 = 0;
         let mut last_motion_at = tokio::time::Instant::now();
+        let mut motion_streak = 0u8;
         let mut budget = MotionBudget::default();
         let mut h264_rate = H264RateController::default();
         let mut avg_frame_bytes: u64 = 32 * 1024;
@@ -3885,13 +3925,17 @@ async fn run_overlapped_uni_media_pipeline(
                 let mut snap_for_h264 = live_snap;
                 snap_for_h264.blocked_ms =
                     ewma_blocked_ms.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+                h264_rate.set_quality(spec.quality);
                 policy.h264_max_bitrate_bps =
                     h264_rate.update(Instant::now(), pw, ph, snap_for_h264);
                 enc_h264_dim.store(h264_rate.resolution_cap(), Ordering::Relaxed);
             }
             let gpu_input = pixels.is_gpu();
-            let settled = enc_limit.load(Ordering::Relaxed) == u32::MAX
-                && last_motion_at.elapsed() >= Duration::from_millis(policy.settle_delay_ms);
+            let settled_for = if enc_limit.load(Ordering::Relaxed) == u32::MAX {
+                last_motion_at.elapsed()
+            } else {
+                Duration::ZERO
+            };
             let cur_pending_sharpen = if force_idr { 0 } else { pending_sharpen_mask };
             let cur_h264_p = if force_idr {
                 0
@@ -3908,7 +3952,7 @@ async fn run_overlapped_uni_media_pipeline(
                     spec,
                     policy,
                     force_idr,
-                    settled,
+                    settled_for,
                     cur_pending_sharpen,
                     cur_h264_p,
                     next_fid,
@@ -3933,6 +3977,14 @@ async fn run_overlapped_uni_media_pipeline(
             if matches!(&uni_res, Ok(None)) && since_motion >= Duration::from_millis(350) {
                 enc_limit.store(u32::MAX, Ordering::Relaxed);
                 budget = MotionBudget::default();
+                if hw_enc_name.is_none()
+                    && spec.quality >= 90
+                    && !live_snap.is_congested(policy.max_inflight_frames)
+                    && live_snap.inflight_frames == 0
+                {
+                    motion_streak = 0;
+                    enc_detail.store(true, Ordering::Relaxed);
+                }
             }
             match uni_res {
                 Ok(Some(step)) => {
@@ -3982,6 +4034,16 @@ async fn run_overlapped_uni_media_pipeline(
                         }
                     }
                     if step.had_motion {
+                        // A resize keyframe or blinking caret must not immediately
+                        // undo the still refresh and produce endless resize cycles.
+                        motion_streak = if since_motion >= Duration::from_millis(200) {
+                            0
+                        } else {
+                            motion_streak.saturating_add(1)
+                        };
+                        if motion_streak >= 3 {
+                            enc_detail.store(false, Ordering::Relaxed);
+                        }
                         last_motion_at = tokio::time::Instant::now();
                     }
                     pending_sharpen_mask = step.pending_sharpen;
@@ -4104,6 +4166,7 @@ async fn run_overlapped_uni_media_pipeline(
                 *current = next_spec;
                 motion_limit.store(u32::MAX, Ordering::Relaxed);
                 h264_dim_cap.store(u32::MAX, Ordering::Relaxed);
+                still_detail.store(false, Ordering::Relaxed);
                 shared_effective_fps.store(next_spec.fps.clamp(1, 60), Ordering::Relaxed);
                 reset_prev_canvas.store(true, Ordering::Release);
                 idle_streak.store(0, Ordering::Relaxed);
@@ -4189,6 +4252,38 @@ mod tests {
             session.close("done");
             serving.await.unwrap();
         }
+    }
+
+    #[test]
+    fn h264_quality_changes_apply_immediately_but_still_respect_congestion() {
+        let mut rc = H264RateController::default();
+        let now = Instant::now();
+        let fast = CongestionSnapshot {
+            cwnd: 512 * 1024,
+            rtt: Duration::from_millis(12),
+            ..Default::default()
+        };
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            rc.set_quality(68);
+            let economy = rc.update(now, w, h, fast).unwrap();
+            rc.set_quality(82);
+            let balanced = rc.update(now, w, h, fast).unwrap();
+            rc.set_quality(92);
+            let detail = rc.update(now, w, h, fast).unwrap();
+            assert!(economy < balanced && balanced < detail);
+            assert!(detail > 28_000_000);
+        }
+        let slow = CongestionSnapshot {
+            cwnd: 16 * 1024,
+            rtt: Duration::from_millis(150),
+            blocked_ms: 40,
+            ..Default::default()
+        };
+        for tick in 1..=12 {
+            rc.update(now + Duration::from_millis(tick * 450), 3840, 2160, slow);
+        }
+        assert!(rc.applied_bitrate_bps().unwrap() <= 2_500_000);
+        assert!(rc.resolution_cap() < 3840);
     }
 
     #[test]

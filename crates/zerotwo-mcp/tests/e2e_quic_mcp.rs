@@ -2250,6 +2250,24 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
         decoded.height
     );
 
+    // High RTT alone must not leave stationary text at preview resolution.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mut recv = overlay_sess.accept_uni_stream().await.unwrap();
+            let raw = recv
+                .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
+                .await
+                .unwrap();
+            let frame = UniMediaFrame::decode(&raw).unwrap();
+            if frame.keyframe && frame.width > decoded.width {
+                assert_eq!((frame.width, frame.height), (2880, 1800));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("stationary Retina desktop never recovered native detail");
+
     // Blocked UDP upgrade must return `None` cleanly while `overlay_sess` stays alive and responsive!
     let upgrade_outcome = doomed_upgrade.await.unwrap();
     assert!(

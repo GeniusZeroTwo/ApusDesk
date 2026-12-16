@@ -3,6 +3,25 @@
 
 use image::RgbaImage;
 
+/// Desktop presets cap the encoder's average rate; the transport can always
+/// request less. At 4K the caps are 14/28/56 Mbps, not fixed network targets.
+pub fn desktop_bitrate_ceiling(width: u32, height: u32, quality: u8) -> u32 {
+    let (per_pixel, min, max) = match quality {
+        90.. => (16, 5_000_000, 56_000_000),
+        75.. => (10, 3_500_000, 28_000_000),
+        _ => (5, 1_500_000, 14_000_000),
+    };
+    let pixels = u64::from(width) * u64::from(height);
+    pixels.saturating_mul(per_pixel).clamp(min, max) as u32
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn encoder_bitrate(width: u32, height: u32, target: Option<u32>) -> u32 {
+    target
+        .unwrap_or_else(|| desktop_bitrate_ceiling(width, height, 82))
+        .clamp(450_000, desktop_bitrate_ceiling(width, height, 92))
+}
+
 // ---------------------------------------------------------------------------
 // ISO/IEC 14496-10 H.264 SPS VUI Zero-Reorder Patcher
 // (`max_num_reorder_frames = 0`, `max_dec_frame_buffering = max_num_ref_frames.max(1)`)

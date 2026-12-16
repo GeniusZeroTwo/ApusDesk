@@ -209,8 +209,7 @@
   // ==================== 纯 GPU WebGL2 highp (fp32) 视网膜双三次 Catmull-Rom + AMD CAS 渲染器 ====================
   // 1. 升级 WebGL2 (#version 300 es) + highp float (32-bit fp32) + texStorage2D 不可变纹理：
   //    彻底修复 Apple Silicon Metal 下 WebGL1 mediump (fp16 仅 1/2048 精度) 在 1080p/2K/4K 下的 UV 量化偏色与字干模糊！
-  // 2. 源纹理保持真实远端分辨率 (仅上传极小脏矩形)，输出帧缓冲自动对齐 Retina 物理像素并在单次 5-Tap Pass 中完成
-  //    抗振铃 Catmull-Rom 双三次重构 + AMD FidelityFX CAS 对比度自适应锐化，缩放窗口 0.2ms 瞬时高清重绘！
+  // 2. 保留原始纹理，静止后按显示比例重绘：缩小和等比时增强文字，放大时做双三次重构。
   function detectHardwareWebGlKind() {
     for (const kind of ["webgl2", "webgl"]) {
       try {
@@ -282,11 +281,40 @@
             uniform float u_upscaling;
             uniform float u_hq_pass;
 
+            // For reductions beyond 2:1 a single bilinear fetch can miss entire
+            // character strokes. Sample across the output pixel's footprint.
+            vec3 sampleDesktop(vec2 uv, vec2 pixel) {
+              if (all(lessThanEqual(pixel, 2.01 * u_inv_src))) {
+                return texture(u_tex, uv).rgb;
+              }
+              vec2 d = 0.25 * pixel;
+              return 0.25 * (texture(u_tex, uv - d).rgb + texture(u_tex, uv + d).rgb
+                          + texture(u_tex, uv + vec2(d.x, -d.y)).rgb
+                          + texture(u_tex, uv + vec2(-d.x, d.y)).rgb);
+            }
+
             void main() {
-              // Motion fast-path (or 1:1 / downscaled view without HQ pass): 1-Tap hardware bilinear
-              // sampling with zero extra texture fetches during continuous 60-120fps motion.
-              if (u_hq_pass < 0.5 || u_upscaling <= 0.5) {
+              // Keep the single-fetch motion path.
+              if (u_hq_pass < 0.5) {
                 outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
+                return;
+              }
+
+              if (u_upscaling <= 0.5) {
+                vec2 pixel = fwidth(v_uv);
+                vec3 c = sampleDesktop(v_uv, pixel);
+                if (u_sharpen > 0.001) {
+                  vec2 dx = vec2(pixel.x, 0.0), dy = vec2(0.0, pixel.y);
+                  vec3 n = sampleDesktop(v_uv - dy, pixel);
+                  vec3 s = sampleDesktop(v_uv + dy, pixel);
+                  vec3 w = sampleDesktop(v_uv - dx, pixel);
+                  vec3 e = sampleDesktop(v_uv + dx, pixel);
+                  // Sharpen luminance only; bound the correction to avoid halos
+                  // and coloured fringes around high-contrast glyphs.
+                  float edge = dot(c - 0.25 * (n + s + w + e), vec3(0.2126, 0.7152, 0.0722));
+                  c += clamp(edge * u_sharpen * 0.65, -0.065, 0.065);
+                }
+                outColor = vec4(clamp(c, 0.0, 1.0), 1.0);
                 return;
               }
 
@@ -373,7 +401,6 @@
         let uHqPassLoc = null;
         let hqSettleTimer = null;
         let hqSettleRaf = null;
-        let lastUpscaling = false;
         let texReady = false;
         let srcW = 0;
         let srcH = 0;
@@ -473,25 +500,15 @@
             if (!isWebGl2 || desiredCssW <= 0 || desiredCssH <= 0) {
               return { outW: srcW, outH: srcH, upscaling: false };
             }
-            const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
-            const physW = Math.round(desiredCssW * dpr);
-            const physH = Math.round(desiredCssH * dpr);
-            // Keep the source texture at full resolution for zooming and
-            // patches, but don't shade a 4K backbuffer for a small window.
-            if (physW < srcW * 0.9 && physH < srcH * 0.9) {
-              const scale = Math.max(physW / srcW, physH / srcH);
-              return {
-                outW: Math.max(1, Math.round(srcW * scale)),
-                outH: Math.max(1, Math.round(srcH * scale)),
-                upscaling: false,
-              };
-            }
-            // Require > 1.05x magnification before activating upscaled backbuffer & 9-Tap HQ pass.
-            if (physW <= srcW * 1.05 && physH <= srcH * 1.05) {
-              return { outW: srcW, outH: srcH, upscaling: false };
-            }
-            const outW = Math.min(3840, Math.max(srcW, physW));
-            const outH = Math.min(2400, Math.max(srcH, physH));
+            // Match device pixels even around 1:1: a second browser resample
+            // after the shader softens text on fractional-DPI displays.
+            const dpr = window.devicePixelRatio || 1;
+            const physW = Math.max(1, Math.round(desiredCssW * dpr));
+            const physH = Math.max(1, Math.round(desiredCssH * dpr));
+            const scale = Math.min(1, Math.max(3840, srcW, srcH) / Math.max(physW, physH),
+              Math.sqrt(Math.max(3840 * 2400, srcW * srcH) / (physW * physH)));
+            const outW = Math.max(1, Math.round(physW * scale));
+            const outH = Math.max(1, Math.round(physH * scale));
             const upscaleRatio = Math.max(outW / Math.max(1, srcW), outH / Math.max(1, srcH));
             return { outW, outH, upscaling: upscaleRatio > 1.05 };
           };
@@ -499,7 +516,6 @@
           const syncViewport = () => {
             if (!texReady || gl.isContextLost()) return false;
             const { outW, outH, upscaling } = computeTargetBackbuffer();
-            lastUpscaling = upscaling;
             let changed = false;
             if (canvas.width !== outW || canvas.height !== outH) {
               canvas.width = outW;
@@ -517,7 +533,7 @@
             if (!texReady || gl.isContextLost()) return;
             syncViewport();
             if (uHqPassLoc) {
-              gl.uniform1f(uHqPassLoc, hqPass && lastUpscaling ? 1.0 : 0.0);
+              gl.uniform1f(uHqPassLoc, hqPass ? 1.0 : 0.0);
             }
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
           };
@@ -528,8 +544,6 @@
             hqSettleTimer = setTimeout(() => {
               hqSettleTimer = null;
               if (!texReady || gl.isContextLost() || document.hidden || !state.connected) return;
-              const { upscaling } = computeTargetBackbuffer();
-              if (!upscaling) return;
               hqSettleRaf = requestAnimationFrame(() => {
                 hqSettleRaf = null;
                 if (!texReady || gl.isContextLost() || document.hidden) return;
@@ -630,11 +644,11 @@
               return resized;
             },
             resizeViewport(cssW, cssH) {
-              desiredCssW = Math.max(0, Math.round(cssW || 0));
-              desiredCssH = Math.max(0, Math.round(cssH || 0));
+              desiredCssW = Math.max(0, cssW || 0);
+              desiredCssH = Math.max(0, cssH || 0);
               if (texReady && !gl.isContextLost()) {
                 if (syncViewport()) {
-                  drawQuad(lastUpscaling);
+                  drawQuad(true);
                 }
               }
             },
@@ -643,7 +657,7 @@
               if (!gl.isContextLost() && uSharpenLoc) {
                 gl.useProgram(program);
                 gl.uniform1f(uSharpenLoc, sharpenOn ? 0.74 : 0.0);
-                drawQuad(lastUpscaling);
+                drawQuad(true);
               }
             },
             cancelPendingHq() {
@@ -920,12 +934,21 @@
     };
   }
 
+  function getRemotePixelSize() {
+    const { w, h } = getRemoteLogicalSize();
+    // xcap reports CoreGraphics points on macOS but DEVMODE pixels on Windows.
+    const scale = state.remoteOs === "macos" && state.monitors.length
+      ? Number(state.monitor?.scale_factor) || 1 : 1;
+    return { w: Math.round(w * scale), h: Math.round(h * scale) };
+  }
+
   function applyViewModeLayout(centerScroll = false) {
     const stage = el("stage-container");
     const wrap = el("canvas-wrap");
     if (!stage || !wrap) return;
 
     const { w: remoteW, h: remoteH } = getRemoteLogicalSize();
+    const pixels = getRemotePixelSize();
     const stageW = Math.max(1, window.innerWidth || stage.clientWidth || 1280);
     const stageH = Math.max(1, window.innerHeight || stage.clientHeight || 800);
 
@@ -944,14 +967,12 @@
         displayH = Math.max(1, Math.round(remoteH * s));
         break;
       }
-      case "original": {
-        displayW = Math.max(1, Math.round(remoteW));
-        displayH = Math.max(1, Math.round(remoteH));
-        break;
-      }
+      case "original":
       case "zoom150": {
-        displayW = Math.max(1, Math.round(remoteW * 1.5));
-        displayH = Math.max(1, Math.round(remoteH * 1.5));
+        // Keep layout stable during temporary transport downscaling.
+        const ratio = (state.viewMode === "zoom150" ? 1.5 : 1) / (window.devicePixelRatio || 1);
+        displayW = Math.max(1, pixels.w * ratio);
+        displayH = Math.max(1, pixels.h * ratio);
         break;
       }
       case "fit":
@@ -989,7 +1010,7 @@
     }
     const resLabel = el("hud-remote-res-label");
     if (resLabel) {
-      resLabel.textContent = `被控端分辨率: ${remoteW} × ${remoteH} (${formatAspectRatio(remoteW, remoteH)})`;
+      resLabel.textContent = `被控端分辨率: ${pixels.w} × ${pixels.h} (${formatAspectRatio(pixels.w, pixels.h)})`;
     }
     const presetSel = el("preset-viewmode-select");
     if (presetSel && presetSel.value !== state.viewMode) {
@@ -3580,6 +3601,9 @@
       ? "主控端不支持 WebCodecs，已使用 JPEG" : state.decoderFallback;
     const reason = [pipeline?.fallback_reason, decoderFallback].filter(Boolean).join("；");
     const details = [
+      state.hasRenderedFrame
+        ? `接收画面：${desktopPresenter.sourceWidth()} × ${desktopPresenter.sourceHeight()} · ${state.latestCodecLabel || "—"}`
+        : "",
       pipeline ? `采集：${pipeline.capture}\n编码器：${pipeline.encoder}\n转换：${pipeline.conversion}` : "暂无被控端编码器统计",
       reason ? `回退：${reason}` : "",
     ].filter(Boolean).join("\n");
@@ -3597,7 +3621,7 @@
       count > 0
         ? `${count} FPS`
         : state.hasRenderedFrame
-          ? "超清静止"
+          ? "画面静止"
           : "0 FPS";
     if (el("fps-metric").textContent !== fpsText) {
       el("fps-metric").textContent = fpsText;
