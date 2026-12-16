@@ -2986,13 +2986,14 @@ async fn run_overlapped_uni_media_pipeline(
                 let hw_h264_active = want_hw_h264
                     && cap_fallback.lock().hardware.is_none()
                     && is_hardware_h264_available();
+                let restore_still = spec.quality >= 90 && cap_detail.load(Ordering::Relaxed);
                 // H.264 adapts bitrate smoothly first and keeps full requested dimension until
                 // bitrate hits its floor under persistent congestion; JPEG uses RTT dimension tiers.
                 let desired_policy_dim = if hw_h264_active {
                     spec.max_dimension
                         .clamp(320, 7680)
                         .min(cap_h264_dim.load(Ordering::Relaxed))
-                } else if spec.quality >= 90 && cap_detail.load(Ordering::Relaxed) {
+                } else if restore_still {
                     policy
                         .effective_max_dimension
                         .max(spec.max_dimension.min(3840))
@@ -3023,7 +3024,10 @@ async fn run_overlapped_uni_media_pipeline(
                         // Restore 100% full sharp quality rapidly when RTT drops < 40ms (e.g. Direct P2P),
                         // while requiring 8 stable ticks near intermediate boundaries to prevent keyframe thrash.
                         upscale_ready_ticks = upscale_ready_ticks.saturating_add(1);
-                        let needed = if cur_rtt < Duration::from_millis(40) || hw_h264_active {
+                        let needed = if restore_still
+                            || hw_h264_active
+                            || cur_rtt < Duration::from_millis(40)
+                        {
                             2
                         } else {
                             8
@@ -3800,6 +3804,7 @@ async fn run_overlapped_uni_media_pipeline(
         let init_path = enc_conn.stats().path;
         let mut prev_lost_packets: u64 = init_path.lost_packets;
         let mut prev_sent_packets: u64 = init_path.sent_packets;
+        let mut loss_window_start = Instant::now();
         let mut idr_warmup_until: Option<Instant> =
             Some(Instant::now() + idr_warmup_window(init_path.rtt));
         let mut sample_start = Instant::now();
@@ -3887,9 +3892,16 @@ async fn run_overlapped_uni_media_pipeline(
                 ewma_blocked_ms = ewma_blocked_ms * 0.75 + waited_ms * 0.25;
             }
             let cur_path = enc_conn.stats().path;
-            if cur_path.sent_packets.saturating_sub(prev_sent_packets) >= 64 {
+            // A still desktop may not send 64 more packets for minutes. Age
+            // out the last burst's losses once the media queue has drained.
+            if cur_path.sent_packets.saturating_sub(prev_sent_packets) >= 64
+                || (live_snap.inflight_frames == 0
+                    && live_snap.backlog_frames == 0
+                    && loss_window_start.elapsed() >= Duration::from_secs(1))
+            {
                 prev_lost_packets = cur_path.lost_packets;
                 prev_sent_packets = cur_path.sent_packets;
+                loss_window_start = Instant::now();
             }
             let (pixels, captured_spec, backend, capture_error) = loop {
                 let notified = enc_ready.notified();
