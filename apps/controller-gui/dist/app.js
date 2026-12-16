@@ -4468,7 +4468,7 @@
     }
   });
 
-  let currentAppVersion = "0.8.4";
+  let currentAppVersion = "0.8.5";
   let latestUpdateReport = null;
   let lastSavedCustomMirror = "";
   let updateChecking = false;
