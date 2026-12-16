@@ -15,7 +15,7 @@ if (!files.length || !manifest.manifest_signature
 }
 const tag = `v${version}`;
 const links = files.slice(0, -1).map(file =>
-  `<li><a href="/releases/${tag}/${file}">${file}</a></li>`).join("\n");
+  `<li><a href="${releases}/download/${tag}/${file}">${file}</a> · <a href="/releases/${tag}/${file}">网关下载</a></li>`).join("\n");
 
 await mkdir(output); // Refuse to deploy a directory containing stale binaries.
 const worker = join(output, "_worker.js");
@@ -43,6 +43,7 @@ await writeFile(join(output, "index.html"), `<!doctype html>
 </style>
 <h1>ApusDesk ${tag}</h1>
 <p>Windows x64 / macOS Apple Silicon · GitHub Releases 下载网关</p>
+<p>点击文件名从 GitHub 直接下载。无法连接时，请选择「网关下载」。</p>
 <ul>${links}</ul>
-<p><a href="/latest.json">热更新签名清单</a> · <a href="${releases}/tag/${tag}">GitHub 直接下载</a> · <a href="${releases}">历史版本</a></p>
+<p><a href="/latest.json">热更新签名清单</a> · <a href="${releases}/tag/${tag}">发布说明</a> · <a href="${releases}">历史版本</a></p>
 </html>`);
