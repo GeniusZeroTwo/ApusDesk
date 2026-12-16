@@ -2,6 +2,8 @@
 //! `dl.alienware.eu.org` gateway) with streaming SHA-256 + NIST FIPS 204
 //! ML-DSA-65 verification and anti-rollback state persistence.
 
+mod gateway;
+
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -226,6 +228,9 @@ pub struct VerifiedPendingUpdate {
     pub platform_key: String,
     pub asset: PlatformUpdateAsset,
     pub manifest_source_url: String,
+    // Keep the winning TLS connection available to the separately created
+    // installer client. Nothing from the WebView can supply this address.
+    pub(crate) gateway: Option<gateway::Selection>,
 }
 
 /// Configuration for `HotUpdateClient`.
@@ -314,7 +319,7 @@ fn cached_native_rustls_config() -> Result<rustls::ClientConfig> {
     Ok(tls_cfg)
 }
 
-fn build_http_client(cfg: &UpdateClientConfig) -> Result<reqwest::Client> {
+fn http_builder(cfg: &UpdateClientConfig) -> Result<reqwest::ClientBuilder> {
     let tls_cfg = cached_native_rustls_config()?;
     let allow_loopback = cfg.allow_loopback_http_for_test;
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -338,9 +343,7 @@ fn build_http_client(cfg: &UpdateClientConfig) -> Result<reqwest::Client> {
         builder = builder.no_proxy();
     }
 
-    builder
-        .build()
-        .map_err(|e| anyhow!("构建热更新 HTTPS 客户端失败: {e}"))
+    Ok(builder)
 }
 
 fn push_unique_url(list: &mut Vec<String>, candidate: String) {
@@ -629,7 +632,9 @@ pub struct HotUpdateClient {
 
 impl HotUpdateClient {
     pub fn new(cfg: UpdateClientConfig) -> Result<Self> {
-        let http = build_http_client(&cfg)?;
+        let http = http_builder(&cfg)?
+            .build()
+            .context("构建热更新 HTTPS 客户端失败")?;
         Ok(Self { cfg, http })
     }
 
@@ -737,23 +742,32 @@ impl HotUpdateClient {
         Ok(urls)
     }
 
-    fn header_timeout(&self) -> Duration {
-        self.cfg
+    fn header_timeout(&self, url: &str) -> Duration {
+        let timeout = self
+            .cfg
             .connect_timeout
             .saturating_add(self.cfg.read_timeout)
-            .max(Duration::from_secs(1))
+            .max(Duration::from_secs(1));
+        if self.cfg.primary_base_url == DEFAULT_UPDATE_BASE_URL
+            && url.starts_with("https://github.com/")
+        {
+            // A stalled GitHub redirect must not hold up the ready gateway.
+            timeout.min(Duration::from_secs(6))
+        } else {
+            timeout
+        }
     }
 
     async fn probe_manifest_bytes(
         &self,
+        http: &reqwest::Client,
         url: &str,
         is_custom_only: bool,
     ) -> std::result::Result<Vec<u8>, SourceProbeFailure> {
         let host = url_host_label(url);
         let send_res = tokio::time::timeout(
-            self.header_timeout(),
-            self.http
-                .get(url)
+            self.header_timeout(url),
+            http.get(url)
                 .header("Cache-Control", "no-cache, no-store, max-age=0")
                 .header("Pragma", "no-cache")
                 .header("Accept", "application/json")
@@ -1013,12 +1027,49 @@ impl HotUpdateClient {
             String,
         )> = None;
 
+        // Overlap gateway DNS/TLS with the normal manifest request. If no
+        // update is available, an unfinished discovery is simply dropped.
+        let mut discovery = std::pin::pin!(gateway::discover(&self.cfg, &self.http));
+        let mut edges = None;
+        let gateway_manifest = format!("{DEFAULT_UPDATE_BASE_URL}/latest.json");
         for url in &manifest_urls {
             let host = url_host_label(url);
             let is_custom_only = has_official_candidates
                 && custom_manifest_url.as_deref() == Some(url.as_str())
                 && primary_manifest_url.as_deref() != Some(url.as_str());
-            match self.probe_manifest_bytes(url, is_custom_only).await {
+            let result = if url == &gateway_manifest {
+                if edges.is_none() {
+                    edges = Some(discovery.as_mut().await);
+                }
+                if let Some(edge) = edges.as_ref().and_then(|list| list.first()) {
+                    let pinned = self.probe_manifest_bytes(&edge.http, url, is_custom_only);
+                    match tokio::time::timeout(Duration::from_secs(4), pinned).await {
+                        Err(_)
+                        | Ok(Err(
+                            SourceProbeFailure::NetworkUnreachable { .. }
+                            | SourceProbeFailure::ServiceUnavailable { .. },
+                        )) => {
+                            self.probe_manifest_bytes(&self.http, url, is_custom_only)
+                                .await
+                        }
+                        Ok(result) => result,
+                    }
+                } else {
+                    self.probe_manifest_bytes(&self.http, url, is_custom_only)
+                        .await
+                }
+            } else {
+                let mut request =
+                    std::pin::pin!(self.probe_manifest_bytes(&self.http, url, is_custom_only));
+                tokio::select! {
+                    response = &mut request => response,
+                    ready = &mut discovery, if edges.is_none() => {
+                        edges = Some(ready);
+                        request.await
+                    }
+                }
+            };
+            match result {
                 Ok(raw_bytes) => match serde_json::from_slice::<UpdateManifest>(&raw_bytes) {
                     Ok(manifest) => match manifest.verify(
                         &self.cfg.trusted_pubkey_b64,
@@ -1141,19 +1192,32 @@ impl HotUpdateClient {
         let (update_available, pending, message) = match disposition {
             VersionDisposition::UpdateAvailable(ref next_ver) => match platform_asset.clone() {
                 Some(asset) => {
+                    let mut message = format!(
+                        "发现新版本 v{next_ver}（ML-DSA-65 后量子签名已校验 · 数据源 {source_label}）"
+                    );
+                    let mut gateway = None;
+                    if let Some(url) = self
+                        .candidate_asset_urls(&manifest, &asset)?
+                        .into_iter()
+                        .find(|url| gateway::is_package(url))
+                    {
+                        let ready = match edges {
+                            Some(ready) => ready,
+                            None => discovery.await,
+                        };
+                        gateway = gateway::fastest(ready, &url, asset.size).await;
+                        if let Some(route) = &gateway {
+                            message.push_str(&format!(" · 网关优选 {}", route.label()));
+                        }
+                    }
                     let pending = VerifiedPendingUpdate {
                         manifest: manifest.clone(),
                         platform_key: self.cfg.platform_key.clone(),
                         asset,
                         manifest_source_url: winning_url.clone(),
+                        gateway,
                     };
-                    (
-                        true,
-                        Some(pending),
-                        format!(
-                            "发现新版本 v{next_ver}（ML-DSA-65 后量子签名已校验 · 数据源 {source_label}）"
-                        ),
-                    )
+                    (true, Some(pending), message)
                 }
                 None => (
                     false,
@@ -1223,6 +1287,10 @@ impl HotUpdateClient {
             &remote_ver,
         )?;
 
+        ensure!(
+            pending.manifest.platforms.get(&pending.platform_key) == Some(&pending.asset),
+            "待下载更新包与已验签平台信息不一致"
+        );
         let expected_size = pending.asset.size;
         ensure!(
             expected_size > 0 && expected_size <= MAX_PACKAGE_BYTES,
@@ -1237,7 +1305,9 @@ impl HotUpdateClient {
             let _ = fs::set_permissions(staging_dir, fs::Permissions::from_mode(0o700));
         }
 
-        let urls = self.candidate_asset_urls(&pending.manifest, &pending.asset)?;
+        let mut urls = std::collections::VecDeque::from(
+            self.candidate_asset_urls(&pending.manifest, &pending.asset)?,
+        );
         let final_path = staging_dir.join(&pending.asset.artifact);
         let part_path = staging_dir.join(format!("{}.part", pending.asset.artifact));
         let mut attempt_errors = Vec::new();
@@ -1245,8 +1315,35 @@ impl HotUpdateClient {
         let mut saw_http_status_failure = false;
         let mut last_local_io_failure: Option<String> = None;
 
-        for url in &urls {
-            let host = url_host_label(url);
+        let mut gateway = pending.gateway.clone();
+        while let Some(url) = urls.pop_front() {
+            let host = url_host_label(&url);
+            let mut selected = gateway.take_if(|_| gateway::is_package(&url));
+            if selected.as_ref().is_some_and(|route| !route.fresh()) {
+                on_progress(UpdateProgressEvent {
+                    phase: "checking".into(),
+                    source_label: host.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes: expected_size,
+                    percent: 0.0,
+                    message: "正在重新测试下载网关线路…".into(),
+                });
+                let edges = gateway::discover(&self.cfg, &self.http).await;
+                selected = gateway::fastest(edges, &url, expected_size).await;
+            }
+            // A measured IP is a preference, never the only route. Retry
+            // through the normal resolver if that connection goes away.
+            let (http, label, timeout) = match &selected {
+                Some(route) => {
+                    urls.push_front(url.clone());
+                    (
+                        &route.edge.http,
+                        format!("{host} · 优选 {}", route.edge.ip),
+                        Duration::from_secs(6),
+                    )
+                }
+                None => (&self.http, host.clone(), self.header_timeout(&url)),
+            };
             let _ = fs::remove_file(&part_path);
 
             on_progress(UpdateProgressEvent {
@@ -1255,14 +1352,13 @@ impl HotUpdateClient {
                 downloaded_bytes: 0,
                 total_bytes: expected_size,
                 percent: 0.0,
-                message: format!("正在从 {host} 高速拉取更新包 v{}...", pending.manifest.version),
+                message: format!("正在从 {label} 拉取更新包 v{}...", pending.manifest.version),
             });
 
             let attempt_res: Result<()> = async {
                 let resp = tokio::time::timeout(
-                    self.header_timeout(),
-                    self.http
-                        .get(url)
+                    timeout,
+                    http.get(&url)
                         .header("Accept", "application/octet-stream")
                         .header("Accept-Encoding", "identity")
                         .send(),
@@ -1314,7 +1410,7 @@ impl HotUpdateClient {
                             total_bytes: expected_size,
                             percent: pct,
                             message: format!(
-                                "正在从 {host} 下载更新包 ({:.1} / {:.1} MB · {:.0}%)",
+                                "正在从 {label} 下载更新包 ({:.1} / {:.1} MB · {:.0}%)",
                                 downloaded as f64 / 1_048_576.0,
                                 expected_size as f64 / 1_048_576.0,
                                 pct
@@ -1381,8 +1477,8 @@ impl HotUpdateClient {
                     {
                         saw_http_status_failure = true;
                     }
-                    tracing::warn!("热更新源 {host} 下载失败，准备尝试备用源: {err_text}");
-                    attempt_errors.push(format!("{host}: {err_text}"));
+                    tracing::warn!("热更新源 {label} 下载失败，准备尝试备用源: {err_text}");
+                    attempt_errors.push(format!("{label}: {err_text}"));
                 }
             }
         }

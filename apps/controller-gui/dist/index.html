@@ -467,7 +467,7 @@
           <div class="form-row">
             <div>
               <div class="form-title">启动时自动检查新版本</div>
-              <div class="form-desc">仅静默拉取并校验版本清单提示新版本，不会在未经确认的情况下自动重启程序</div>
+              <div class="form-desc">发现新版本后，自动用更新包的前 64 KiB 测试网关线路。点击「立即热更新」后才会下载完整更新包并重启。</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="update-autocheck-check" checked />
@@ -491,7 +491,7 @@
           </div>
 
           <div class="mesh-actions-foot">
-            <span id="update-feedback-msg" class="foot-tip">已填写的优选域名会优先用于检查更新和下载更新包。</span>
+            <span id="update-feedback-msg" class="foot-tip">优选域名先于默认源。使用官方网关时，自动选择实测最快的可用 IP。</span>
             <div class="hero-foot-btns">
               <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
             </div>

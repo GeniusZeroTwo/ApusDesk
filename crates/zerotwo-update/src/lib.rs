@@ -1249,6 +1249,7 @@ mod tests {
             manifest,
             platform_key: platform,
             manifest_source_url: format!("http://{a_ssrf}/latest.json"),
+            gateway: None,
         };
 
         let stage = temp_cfg.path().join("stage_adv");
@@ -2378,6 +2379,7 @@ mod tests {
             manifest: clean_manifest,
             platform_key: platform,
             manifest_source_url: format!("http://{a_404}/latest.json"),
+            gateway: None,
         };
         let dl_sync_err = c_no_rel
             .download_verified_asset(&pending_sync, &temp_cfg.path().join("sync_stage"), |_| {})

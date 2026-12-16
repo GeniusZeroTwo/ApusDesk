@@ -4879,14 +4879,14 @@
 
   async function runUpdateCheck(manual = true) {
     if (updateInstalling) return;
+    const checkingMessage = "正在核验版本清单签名并检测下载网关线路…";
     if (updateChecking) {
       if (manual && !updateCheckManual) {
         updateCheckManual = true;
         const descInFlight = el("update-status-desc");
         if (descInFlight) {
           descInFlight.style.color = "";
-          descInFlight.textContent =
-            "正在获取版本清单并核验 ML-DSA-65 签名...";
+          descInFlight.textContent = checkingMessage;
         }
       }
       if (updateCheckPromise) {
@@ -4905,7 +4905,7 @@
     }
     if (updateCheckManual && desc) {
       desc.style.color = "";
-      desc.textContent = "正在获取版本清单并核验 ML-DSA-65 签名...";
+      desc.textContent = checkingMessage;
     }
 
     updateCheckPromise = (async () => {
