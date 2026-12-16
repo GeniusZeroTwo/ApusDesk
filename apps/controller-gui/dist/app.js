@@ -80,7 +80,7 @@
   ];
 
   const MAX_AUTO_RECONNECT_ATTEMPTS = 4;
-  const AUTO_RECONNECT_BACKOFFS_MS = [450, 900, 1400, 1800];
+  const AUTO_RECONNECT_BACKOFFS_MS = [0, 900, 1400, 1800];
   const AUTO_RECONNECT_DIAL_TIMEOUT_MS = 2600;
 
   const MCP_GUARD_MODES = new Set([
@@ -186,6 +186,7 @@
     mediaSessionGen: 0,
     hostDisplayName: "",
     hasRenderedFrame: false,
+    firstFrameTiming: null,
     lastRenderedFrameId: null,
     hiddenDroppedFrames: false,
     remoteCursorByte: null,
@@ -1981,6 +1982,12 @@
         applyViewModeLayout(false);
       }
     }
+    if (state.hasRenderedFrame && state.firstFrameTiming) {
+      const { start, connected, label, handshake } = state.firstFrameTiming;
+      state.firstFrameTiming = null;
+      const total = Math.round(performance.now() - start);
+      pushAuditLine(`${label}首帧 ${total} ms（连接 ${Math.round(connected - start)} ms，${handshake}）`);
+    }
   }
 
   function scheduleVsyncPresent() {
@@ -2174,7 +2181,13 @@
     });
   }
 
-  function applyConnectedSessionInfo(info, isReconnect) {
+  function applyConnectedSessionInfo(info, isReconnect, start) {
+    state.firstFrameTiming = {
+      start,
+      connected: performance.now(),
+      label: isReconnect ? "重连" : "连接",
+      handshake: info.used_zero_rtt ? "QUIC 0-RTT" : "QUIC 1-RTT",
+    };
     resetFileDrag();
     canDragFiles = info.system?.permission === "full_access";
     state.connected = true;
@@ -2256,6 +2269,10 @@
       }).catch(() => {});
     }
 
+    if (state.lastConnectParams && info.cert_fingerprint) {
+      state.lastConnectParams.fingerprint = info.cert_fingerprint;
+    }
+
     if (isReconnect) {
       applyViewModeLayout(false);
       pushAuditLine(`网络已恢复，已自动重新连接 ${hostTitle} (${info.path_label})`);
@@ -2283,6 +2300,7 @@
 
   async function runAutoReconnectLoop() {
     if (state.reconnecting || state.manualDisconnect || !state.lastConnectParams) return;
+    const reconnectStart = performance.now();
     resetFileDrag();
     state.reconnecting = true;
     state.connected = false;
@@ -2311,7 +2329,7 @@
       attempt++
     ) {
       const backoffMs =
-        AUTO_RECONNECT_BACKOFFS_MS[attempt - 1] ||
+        AUTO_RECONNECT_BACKOFFS_MS[attempt - 1] ??
         AUTO_RECONNECT_BACKOFFS_MS[AUTO_RECONNECT_BACKOFFS_MS.length - 1];
       el("reconnect-title").textContent = `连接中断，正在自动重连 (${attempt}/${MAX_AUTO_RECONNECT_ATTEMPTS})...`;
       el("reconnect-sub").textContent =
@@ -2320,7 +2338,7 @@
           : `正在等待网络恢复（约 ${Math.ceil(backoffMs / 1000)} 秒后第 ${attempt} 次重试，未恢复将自动返回主界面）`;
       el("reconnect-now-btn").disabled = false;
 
-      await waitReconnectDelay(backoffMs);
+      if (backoffMs > 0) await waitReconnectDelay(backoffMs);
       if (state.manualDisconnect) break;
 
       el("reconnect-title").textContent = `正在重连远程设备 (${attempt}/${MAX_AUTO_RECONNECT_ATTEMPTS})...`;
@@ -2343,7 +2361,7 @@
           await invoke("disconnect_session").catch(() => {});
           break;
         }
-        applyConnectedSessionInfo(info, true);
+        applyConnectedSessionInfo(info, true, reconnectStart);
         return;
       } catch (err) {
         el("reconnect-now-btn").disabled = false;
@@ -2405,6 +2423,8 @@
   }
 
   async function dialWithExplicitParams(params) {
+    const dialStart = performance.now();
+    if (ticketPrewarmTimer) clearTimeout(ticketPrewarmTimer);
     showError(null);
     state.manualDisconnect = false;
     state.reconnecting = false;
@@ -2418,7 +2438,7 @@
       state.lastConnectParams = { ...params };
       state.preferredMonitorId = null;
       refreshConnectionHistory();
-      applyConnectedSessionInfo(info, false);
+      applyConnectedSessionInfo(info, false, dialStart);
     } catch (err) {
       const raw = String(err || "连接失败");
       if (
@@ -2533,6 +2553,11 @@
     for (const entry of entries) {
       const li = document.createElement("li");
       li.className = entry.pinned ? "history-tile is-pinned" : "history-tile";
+      if (entry.mode === "ticket" && entry.ticket && entry.rendezvous !== false) {
+        const triggerPrewarm = () => scheduleTicketSignalingPrewarm(entry.ticket);
+        li.addEventListener("pointerenter", triggerPrewarm);
+        li.addEventListener("focusin", triggerPrewarm);
+      }
 
       const top = document.createElement("div");
       top.className = "hist-top";
@@ -2702,6 +2727,43 @@
       remember_secret: el("remember-secret-check").checked,
     };
     await dialWithExplicitParams(params);
+  }
+
+  // 粘贴/输入连接码或悬停历史连接卡片时提前预热 WSS 信令连接（省去点击后 TCP+TLS+WS+鉴权 4 个 RTT）
+  let ticketPrewarmTimer = null;
+  let lastPrewarmedTicket = "";
+  let lastPrewarmAt = 0;
+  function scheduleTicketSignalingPrewarm(raw) {
+    const trimmed = String(raw || "").trim();
+    if (trimmed.length < 32 || (!trimmed.startsWith("ad1_") && !trimmed.startsWith("zt1_"))) {
+      return;
+    }
+    const now = Date.now();
+    if (trimmed === lastPrewarmedTicket && now - lastPrewarmAt < 18000) {
+      return;
+    }
+    if (ticketPrewarmTimer) clearTimeout(ticketPrewarmTimer);
+    ticketPrewarmTimer = setTimeout(() => {
+      ticketPrewarmTimer = null;
+      lastPrewarmedTicket = trimmed;
+      lastPrewarmAt = Date.now();
+      invoke("prewarm_ticket_signaling", { ticket: trimmed }).catch(() => {});
+    }, 100);
+  }
+  const ticketInputEl = el("ticket-input");
+  if (ticketInputEl) {
+    ticketInputEl.addEventListener("input", () => {
+      if (el("rendezvous-check").checked) {
+        scheduleTicketSignalingPrewarm(ticketInputEl.value);
+      }
+    });
+    ticketInputEl.addEventListener("paste", () => {
+      setTimeout(() => {
+        if (el("rendezvous-check").checked) {
+          scheduleTicketSignalingPrewarm(ticketInputEl.value);
+        }
+      }, 0);
+    });
   }
 
   // 支持直接把“IP:19020 配对密钥”一次性粘贴进地址框并自动拆分填充两项

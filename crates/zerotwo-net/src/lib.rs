@@ -13,7 +13,10 @@ pub mod stun;
 pub mod tls;
 pub mod virtual_net;
 
-pub use endpoint::{ZeroTwoClientSession, ZeroTwoEndpoint};
+pub use endpoint::{
+    ZeroTwoClientSession, ZeroTwoEndpoint, is_immediate_unpunched_candidate,
+    resolve_effective_ticket_broker, resolve_effective_ticket_namespace,
+};
 pub use lan_discovery::{
     LAN_DISCOVERY_MULTICAST_V4, LanAdvertiseConfig, LanDiscoveryResponder, discover_lan_peers,
 };
@@ -25,19 +28,22 @@ pub use overlay::{
 pub use portmap::{
     ActivePortMapping, DEFAULT_PORTMAP_LEASE_SECS, DEFAULT_PORTMAP_RENEW_INTERVAL,
     NAT_PMP_PCP_PORT, PhysicalLanIface, PortMapHandle, PortMapProtocol, PortMapStatus,
-    acquire_best_lan_port_mapping, derive_candidate_gateways, discover_physical_lan_interfaces,
-    is_globally_routable_public_ipv4, map_upnp_igd_from_location, probe_pcp_or_natpmp_gateway,
+    acquire_best_lan_port_mapping, clear_portmap_negative_cache, derive_candidate_gateways,
+    discover_physical_lan_interfaces, is_globally_routable_public_ipv4,
+    is_lan_portmap_recently_unavailable, map_upnp_igd_from_location, probe_pcp_or_natpmp_gateway,
     release_port_mapping,
 };
 pub use punch_socket::{
     DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, ObservedReflexivePeer,
     PunchingUdpSocket, ZTP_ACK_MAGIC, ZTP_PACKET_LEN, ZTP_PROBE_MAGIC,
-    build_birthday_spray_targets, encode_ztp_packet, endpoint_tag_from_fingerprint,
-    expand_punch_targets_with_port_prediction, normalize_socket_addr,
+    build_birthday_spray_targets, clear_stun_dns_cache, encode_ztp_packet,
+    endpoint_tag_from_fingerprint, expand_punch_targets_with_port_prediction,
+    normalize_socket_addr,
 };
 pub use rendezvous::{
     DEFAULT_SIGNAL_ENDPOINT, InMemoryRendezvousBroker, RendezvousTransport, connect_signaling,
-    derive_mesh_namespace_id, probe_signal_rtt_ms, public_signal_address, validate_signal_endpoint,
+    connect_signaling_for_room, derive_mesh_namespace_id, prewarm_signal_tls,
+    prewarm_signaling_room, probe_signal_rtt_ms, public_signal_address, validate_signal_endpoint,
 };
 pub use stun::{
     DEFAULT_PUBLIC_STUN_SERVERS, STUN_STRIDE_TAG_PREFIX, StunProbeReport, parse_stun_stride_tag,
@@ -114,7 +120,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_100_126_direct_dial_fails_fast_and_tickets_skip_legacy_relay_and_bypass_offline_wss() {
+    async fn legacy_100_126_direct_dial_fails_fast_and_tickets_skip_legacy_relay_and_bypass_offline_wss()
+     {
         use zerotwo_proto::{
             CandidateAddr, CandidateKind, OverlayProvider, PermissionLevel, RpcRequest,
             RpcResponse, SystemInfo, read_frame, write_frame,
@@ -139,7 +146,8 @@ mod tests {
             t0.elapsed()
         );
         assert!(
-            err.to_string().contains("v0.7.0 已移除内置 100.126.x.y 公共中转"),
+            err.to_string()
+                .contains("v0.7.0 已移除内置 100.126.x.y 公共中转"),
             "unexpected error message: {err:#}"
         );
 
@@ -171,6 +179,7 @@ mod tests {
                         screen_recording_granted: true,
                         accessibility_granted: true,
                     },
+                    live_stream_started: false,
                 },
             )
             .await
@@ -226,9 +235,11 @@ mod tests {
             read_frame, write_frame,
         };
 
-        let server_ep =
-            ZeroTwoEndpoint::bind_addr("127.0.0.1:0".parse().unwrap(), NodeIdentity::generate().unwrap())
-                .expect("bind server");
+        let server_ep = ZeroTwoEndpoint::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        )
+        .expect("bind server");
         let server_addr = server_ep.local_addr().unwrap();
         let client_ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap())
             .expect("bind client");
@@ -265,6 +276,7 @@ mod tests {
                                             screen_recording_granted: true,
                                             accessibility_granted: true,
                                         },
+                                        live_stream_started: false,
                                     }
                                 } else {
                                     RpcResponse::Error {
@@ -390,7 +402,11 @@ mod tests {
 
         let expanded = expand_punch_targets_with_port_prediction(&cands);
         // Legacy removed `100.126.*` addresses must be excluded from raw UDP OOB hole-punching
-        assert!(!expanded.iter().any(|a| is_legacy_builtin_relay_ipv4(a.ip())));
+        assert!(
+            !expanded
+                .iter()
+                .any(|a| is_legacy_builtin_relay_ipv4(a.ip()))
+        );
         // Exact LAN + exact STUN ports come first, followed by `+1..=+36` and `-6..-1`
         assert_eq!(expanded[0], "192.168.1.20:19020".parse().unwrap());
         assert_eq!(expanded[1], "223.116.224.218:37900".parse().unwrap());
@@ -562,7 +578,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_stun_stride_profiling_birthday_spray_and_ztp1_ztpa_symmetric_to_cone_quic_lock_on() {
+    async fn multi_stun_stride_profiling_birthday_spray_and_ztp1_ztpa_symmetric_to_cone_quic_lock_on()
+     {
         use std::net::Ipv4Addr;
         use zerotwo_proto::{
             CandidateAddr, CandidateKind, ConnectionTicket, RpcRequest, RpcResponse, now_unix_ms,
@@ -704,7 +721,9 @@ mod tests {
                     break;
                 };
                 let resp = match req {
-                    RpcRequest::Authenticate { pairing_token, .. } if pairing_token == "sym-tok-99" => {
+                    RpcRequest::Authenticate { pairing_token, .. }
+                        if pairing_token == "sym-tok-99" =>
+                    {
                         RpcResponse::AuthOk {
                             system: zerotwo_proto::SystemInfo {
                                 hostname: "symmetric-nat-agent".into(),
@@ -718,6 +737,7 @@ mod tests {
                                 screen_recording_granted: true,
                                 accessibility_granted: true,
                             },
+                            live_stream_started: false,
                         }
                     }
                     RpcRequest::Ping { client_time_ms } => RpcResponse::Pong {
@@ -921,9 +941,14 @@ mod tests {
                 interface_name: Some("stun:delta=4".into()),
             },
         ];
-        let spray_r1 = build_birthday_spray_targets(&mixed_cands, true, DEFAULT_BIRTHDAY_SPRAY_PORTS);
-        let spray_r2 = build_birthday_spray_targets(&mixed_cands, true, DEFAULT_BIRTHDAY_SPRAY_PORTS);
-        assert_ne!(spray_r1, spray_r2, "successive spray rounds must probe fresh random ports");
+        let spray_r1 =
+            build_birthday_spray_targets(&mixed_cands, true, DEFAULT_BIRTHDAY_SPRAY_PORTS);
+        let spray_r2 =
+            build_birthday_spray_targets(&mixed_cands, true, DEFAULT_BIRTHDAY_SPRAY_PORTS);
+        assert_ne!(
+            spray_r1, spray_r2,
+            "successive spray rounds must probe fresh random ports"
+        );
         let around_stun_base = spray_r1
             .iter()
             .filter(|a| (50_688..=52_224).contains(&a.port()))
@@ -938,7 +963,9 @@ mod tests {
         ep.punch_socket().send_ztp_probe(self_addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(
-            ep.punch_socket().observed_reflexive_peers_snapshot().is_empty(),
+            ep.punch_socket()
+                .observed_reflexive_peers_snapshot()
+                .is_empty(),
             "self-hairpinned ZTP1 probes must never be recorded as remote reflexive peers"
         );
 
@@ -972,6 +999,7 @@ mod tests {
                             screen_recording_granted: true,
                             accessibility_granted: true,
                         },
+                        live_stream_started: false,
                     };
                     write_frame(&mut send, &resp).await.unwrap();
                     send.finish().unwrap();
@@ -979,7 +1007,11 @@ mod tests {
             }
         });
 
-        let stale_port = if srv_real_addr.port() < 30_000 { 60_222 } else { 12_222 };
+        let stale_port = if srv_real_addr.port() < 30_000 {
+            60_222
+        } else {
+            12_222
+        };
         let ticket = ConnectionTicket {
             version: 1,
             device_name: "birthday-ztpa-agent".into(),
@@ -1090,6 +1122,7 @@ mod tests {
                                 screen_recording_granted: true,
                                 accessibility_granted: true,
                             },
+                            live_stream_started: false,
                         };
                         let _ = write_frame(&mut send, &resp).await;
                         let _ = send.finish();
@@ -1118,7 +1151,13 @@ mod tests {
             }],
         );
         let sess = client_ep
-            .connect_via_rendezvous(&ticket, flaky.as_ref(), false, "Retry-Test", Duration::from_secs(6))
+            .connect_via_rendezvous(
+                &ticket,
+                flaky.as_ref(),
+                false,
+                "Retry-Test",
+                Duration::from_secs(6),
+            )
             .await
             .expect("second DialOffer retransmit must recover after first offer is dropped");
 
@@ -1224,6 +1263,7 @@ mod tests {
                             screen_recording_granted: true,
                             accessibility_granted: true,
                         },
+                        live_stream_started: false,
                     };
                     let _ = write_frame(&mut send, &resp).await;
                     let _ = send.finish();
@@ -1262,8 +1302,8 @@ mod tests {
 
     #[tokio::test]
     async fn synced_ticket_auto_syncs_broker_and_namespace_across_mismatched_endpoints() {
-        use std::sync::Arc;
         use crate::endpoint::resolve_effective_ticket_broker;
+        use std::sync::Arc;
         use zerotwo_proto::{
             CandidateAddr, CandidateKind, ConnectionTicket, PermissionLevel, RpcRequest,
             RpcResponse, SystemInfo, read_frame, write_frame,
@@ -1302,8 +1342,14 @@ mod tests {
         );
         assert!(synced_ticket.rendezvous_ns.is_some());
 
-        assert_eq!(resolve_effective_ticket_broker(&synced_ticket, Some(DEFAULT_SIGNAL_ENDPOINT)), None);
-        assert_eq!(resolve_effective_ticket_broker(&synced_ticket, Some(&private)), Some(private));
+        assert_eq!(
+            resolve_effective_ticket_broker(&synced_ticket, Some(DEFAULT_SIGNAL_ENDPOINT)),
+            None
+        );
+        assert_eq!(
+            resolve_effective_ticket_broker(&synced_ticket, Some(&private)),
+            Some(private)
+        );
 
         let srv_ep_clone = server_ep.clone();
         let srv_task = tokio::spawn(async move {
@@ -1330,6 +1376,7 @@ mod tests {
                                     screen_recording_granted: true,
                                     accessibility_granted: true,
                                 },
+                                live_stream_started: false,
                             };
                             let _ = write_frame(&mut send, &resp).await;
                             let _ = send.finish();
@@ -1406,13 +1453,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_ticket_dial_does_not_poison_conntrack_with_premature_stun_packets_on_attempt_1() {
+    async fn parallel_ticket_dial_does_not_poison_conntrack_with_premature_stun_packets_on_attempt_1()
+     {
+        use parking_lot::Mutex;
         use std::collections::HashSet;
         use std::future::Future;
         use std::pin::Pin;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use parking_lot::Mutex;
         use tokio::sync::mpsc;
         use zerotwo_proto::{
             CandidateAddr, CandidateKind, EncryptedRendezvousEnvelope, PermissionLevel,
@@ -1524,6 +1572,7 @@ mod tests {
                             screen_recording_granted: true,
                             accessibility_granted: true,
                         },
+                        live_stream_started: false,
                     };
                     let _ = write_frame(&mut send, &resp).await;
                     let _ = send.finish();
@@ -1630,5 +1679,201 @@ mod tests {
         nat_proxy_task.abort();
         server_ep.quinn_endpoint().close(0u32.into(), b"done");
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_peer_tls13_psk_resumption_and_safe_0rtt_authenticate_succeeds_and_isolates_peers()
+     {
+        use zerotwo_proto::{
+            CandidateAddr, CandidateKind, PermissionLevel, RpcRequest, RpcResponse, SystemInfo,
+            now_unix_ms, read_frame, write_frame,
+        };
+
+        let spawn_0rtt_server = |name: &'static str, expected_tok: &'static str| {
+            let server_ep = ZeroTwoEndpoint::bind_addr(
+                "127.0.0.1:0".parse().unwrap(),
+                NodeIdentity::generate().unwrap(),
+            )
+            .expect("bind server");
+            let server_addr = server_ep.local_addr().unwrap();
+            let srv_ep = server_ep.clone();
+            let task = tokio::spawn(async move {
+                while let Some(inc) = srv_ep.accept().await {
+                    tokio::spawn(async move {
+                        let Ok(connecting) = inc.accept() else {
+                            return;
+                        };
+                        let conn = match connecting.into_0rtt() {
+                            Ok((c, accepted)) => {
+                                tokio::spawn(async move {
+                                    let _ = accepted.await;
+                                });
+                                c
+                            }
+                            Err(c) => match c.await {
+                                Ok(conn) => conn,
+                                Err(_) => return,
+                            },
+                        };
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let Ok(req) = read_frame::<_, RpcRequest>(&mut recv).await else {
+                                break;
+                            };
+                            let resp = match req {
+                                RpcRequest::Authenticate { pairing_token, .. }
+                                    if pairing_token == expected_tok =>
+                                {
+                                    RpcResponse::AuthOk {
+                                        system: SystemInfo {
+                                            hostname: name.into(),
+                                            os: std::env::consts::OS.into(),
+                                            arch: std::env::consts::ARCH.into(),
+                                            monitors: vec![],
+                                            virtual_ips: vec![],
+                                            permission: PermissionLevel::FullAccess,
+                                            kill_switch_tripped: false,
+                                            kill_switch_reason: None,
+                                            screen_recording_granted: true,
+                                            accessibility_granted: true,
+                                        },
+                                        live_stream_started: false,
+                                    }
+                                }
+                                RpcRequest::Authenticate { .. } => RpcResponse::Error {
+                                    code: "auth_failed".into(),
+                                    message: "invalid pairing token".into(),
+                                },
+                                RpcRequest::Ping { client_time_ms } => RpcResponse::Pong {
+                                    client_time_ms,
+                                    agent_time_ms: now_unix_ms(),
+                                },
+                                _ => break,
+                            };
+                            let _ = write_frame(&mut send, &resp).await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            });
+            (server_ep, server_addr, task)
+        };
+
+        let (srv_a, addr_a, task_a) = spawn_0rtt_server("host-a", "tok-a");
+        let (srv_b, addr_b, task_b) = spawn_0rtt_server("host-b", "tok-b");
+        let ticket_a = srv_a.build_ticket(
+            "host-a",
+            "tok-a",
+            vec![CandidateAddr {
+                addr: addr_a,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+        let ticket_b = srv_b.build_ticket(
+            "host-b",
+            "tok-b",
+            vec![CandidateAddr {
+                addr: addr_b,
+                kind: CandidateKind::Lan,
+                interface_name: Some("lo0".into()),
+            }],
+        );
+
+        let shared_client_id = NodeIdentity::generate().unwrap();
+
+        // 1. First connection to Host A: cold 1-RTT mTLS handshake -> server issues TLS 1.3 NewSessionTickets
+        let c1 = ZeroTwoEndpoint::bind_client_only(0, shared_client_id.clone()).unwrap();
+        let s1 = c1
+            .connect_ticket(&ticket_a, "Client-1", Duration::from_secs(3))
+            .await
+            .expect("first 1-RTT connection to Host A");
+        assert!(!s1.used_zero_rtt(), "cold first dial must be 1-RTT");
+        assert_eq!(s1.peer_cert_fingerprint(), srv_a.identity().fingerprint_hex);
+        // Allow post-handshake NewSessionTicket frames to arrive before closing
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        s1.close("done_1");
+
+        // 2. Second connection from a FRESH endpoint reusing `shared_client_id`:
+        //    must resume Host A's TLS 1.3 PSK ticket and complete Authenticate in 0-RTT!
+        let c2 = ZeroTwoEndpoint::bind_client_only(0, shared_client_id.clone()).unwrap();
+        let s2 = c2
+            .connect_ticket(&ticket_a, "Client-2", Duration::from_secs(3))
+            .await
+            .expect("resumed 0-RTT connection to Host A");
+        assert!(
+            s2.used_zero_rtt(),
+            "repeat dial to pinned peer must use QUIC 0-RTT PSK resumption"
+        );
+        assert_eq!(s2.device_name(), "host-a");
+        assert_eq!(s2.peer_cert_fingerprint(), srv_a.identity().fingerprint_hex);
+        let pong = s2
+            .rpc(RpcRequest::Ping { client_time_ms: 42 })
+            .await
+            .expect("Ping after 0-RTT Authenticate");
+        assert!(matches!(
+            pong,
+            RpcResponse::Pong {
+                client_time_ms: 42,
+                ..
+            }
+        ));
+        s2.close("done_2");
+
+        // 3. Wrong pairing token over 0-RTT must still fast-fail with authentication rejected!
+        let mut bad_ticket_a = ticket_a.clone();
+        bad_ticket_a.pairing_token = "wrong-tok".into();
+        let c3 = ZeroTwoEndpoint::bind_client_only(0, shared_client_id.clone()).unwrap();
+        let bad_err = c3
+            .connect_ticket(&bad_ticket_a, "Client-Bad", Duration::from_secs(3))
+            .await
+            .err()
+            .expect("wrong token in 0-RTT must fail");
+        assert!(bad_err.to_string().contains("authentication rejected"));
+
+        // Replace the server's session store while keeping the exact certificate,
+        // as on a host restart. The stale PSK must fall back on the same connection.
+        srv_a
+            .quinn_endpoint()
+            .set_server_config(Some(srv_a.identity().build_quinn_server_config().unwrap()));
+        let fallback = c3
+            .connect_ticket(&ticket_a, "After-Restart", Duration::from_secs(3))
+            .await
+            .expect("rejected early data should retry Authenticate over 1-RTT");
+        assert!(!fallback.used_zero_rtt());
+        assert_eq!(
+            fallback.peer_cert_fingerprint(),
+            srv_a.identity().fingerprint_hex
+        );
+        fallback.close("done_fallback");
+
+        let mut unpinned = ticket_a.clone();
+        unpinned.cert_fingerprint = None;
+        let tofu = c3
+            .connect_ticket(&unpinned, "Unpinned", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(!tofu.used_zero_rtt());
+        assert_eq!(
+            tofu.peer_cert_fingerprint(),
+            srv_a.identity().fingerprint_hex
+        );
+        tofu.close("done_tofu");
+
+        // 4. Connecting SAME client identity to Host B (different cert_fingerprint, same SNI)
+        //    must be cleanly isolated with zero cross-host session ticket collision!
+        let c4 = ZeroTwoEndpoint::bind_client_only(0, shared_client_id).unwrap();
+        let s4 = c4
+            .connect_ticket(&ticket_b, "Client-B", Duration::from_secs(3))
+            .await
+            .expect("connection to distinct Host B must succeed cleanly");
+        assert!(!s4.used_zero_rtt());
+        assert_eq!(s4.device_name(), "host-b");
+        assert_eq!(s4.peer_cert_fingerprint(), srv_b.identity().fingerprint_hex);
+        s4.close("done_4");
+
+        task_a.abort();
+        task_b.abort();
+        srv_a.quinn_endpoint().close(0u32.into(), b"done");
+        srv_b.quinn_endpoint().close(0u32.into(), b"done");
     }
 }

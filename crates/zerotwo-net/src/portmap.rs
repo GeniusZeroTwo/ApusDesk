@@ -22,9 +22,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zerotwo_proto::CandidateKind;
 
-use crate::overlay::{
-    classify_interface_ip_with_flags, is_cgnat_ipv4, is_fake_ip_proxy_ipv4,
-};
+use crate::overlay::{classify_interface_ip_with_flags, is_cgnat_ipv4, is_fake_ip_proxy_ipv4};
 use crate::stun::StunProbeReport;
 
 /// Default NAT-PMP / PCP gateway UDP port (RFC 6886 / RFC 6887).
@@ -139,7 +137,10 @@ impl ActivePortMapping {
     ///    (`external_ip == stun_ipv4`). When `external_ip != stun_ipv4`, the router sits behind an
     ///    outer carrier NAT (double-NAT): we keep the router mapping active (turning double-NAT
     ///    into single-NAT for STUN hole punching!) without advertising an unreachable middle IP.
-    pub fn validated_public_addr(&self, stun_report: Option<&StunProbeReport>) -> Option<SocketAddr> {
+    pub fn validated_public_addr(
+        &self,
+        stun_report: Option<&StunProbeReport>,
+    ) -> Option<SocketAddr> {
         if self.external_port == 0 || !is_globally_routable_public_ipv4(self.external_ip) {
             return None;
         }
@@ -561,7 +562,9 @@ async fn probe_pcp_or_natpmp_gateway_inner(
             }
 
             let step = if !retried {
-                retry_delay.saturating_sub(natpmp_start.elapsed()).max(Duration::from_millis(15))
+                retry_delay
+                    .saturating_sub(natpmp_start.elapsed())
+                    .max(Duration::from_millis(15))
             } else {
                 Duration::from_millis(200)
             };
@@ -574,7 +577,8 @@ async fn probe_pcp_or_natpmp_gateway_inner(
                         observed_ip = Some(ip);
                     }
                     if observed_map.is_none()
-                        && let Some(mapped) = parse_natpmp_udp_map_response(&buf[..n], internal_port)
+                        && let Some(mapped) =
+                            parse_natpmp_udp_map_response(&buf[..n], internal_port)
                     {
                         observed_map = Some(mapped);
                     }
@@ -728,7 +732,9 @@ fn extract_xml_tag_value<'a>(xml: &'a str, local_tag: &str) -> Option<&'a str> {
             continue;
         }
         if bytes[lt + 1] == b'/' {
-            pos = xml[lt + 2..].find('>').map_or(xml.len(), |g| lt + 2 + g + 1);
+            pos = xml[lt + 2..]
+                .find('>')
+                .map_or(xml.len(), |g| lt + 2 + g + 1);
             continue;
         }
         let Some(rel_gt) = xml[lt + 1..].find('>') else {
@@ -787,7 +793,11 @@ fn iter_xml_service_blocks(xml: &str) -> Vec<&str> {
         };
         let gt = lt + 1 + rel_gt;
         let hdr = xml[lt + 1..gt].trim();
-        if !hdr.starts_with('/') && !hdr.starts_with('!') && !hdr.starts_with('?') && !hdr.ends_with('/') {
+        if !hdr.starts_with('/')
+            && !hdr.starts_with('!')
+            && !hdr.starts_with('?')
+            && !hdr.ends_with('/')
+        {
             let name = hdr.split_whitespace().next().unwrap_or("");
             let bare = name.rsplit_once(':').map_or(name, |(_, n)| n);
             if bare.eq_ignore_ascii_case("service") {
@@ -950,7 +960,10 @@ fn is_unframed_upnp_xml_complete(raw: &[u8]) -> bool {
     bare.eq_ignore_ascii_case("root") || bare.eq_ignore_ascii_case("envelope")
 }
 
-async fn connect_tcp_from_iface(local_ip: Ipv4Addr, dest: SocketAddr) -> std::io::Result<TcpStream> {
+async fn connect_tcp_from_iface(
+    local_ip: Ipv4Addr,
+    dest: SocketAddr,
+) -> std::io::Result<TcpStream> {
     if !local_ip.is_unspecified()
         && let Ok(sock) = TcpSocket::new_v4()
         && sock
@@ -1530,6 +1543,51 @@ fn release_port_mapping_best_effort_on_drop(mapping: ActivePortMapping) {
     }
 }
 
+const PORTMAP_UNAVAILABLE_CACHE_TTL: Duration = Duration::from_secs(120);
+
+fn lan_subnet_fingerprint(ifaces: &[PhysicalLanIface]) -> Vec<(Ipv4Addr, u8)> {
+    let mut fp: Vec<(Ipv4Addr, u8)> = ifaces.iter().map(|i| (i.local_ip, i.prefix_len)).collect();
+    fp.sort_unstable();
+    fp.dedup();
+    fp
+}
+
+type PortmapNegativeCache = Mutex<Option<(Vec<(Ipv4Addr, u8)>, std::time::Instant)>>;
+
+fn portmap_negative_cache() -> &'static PortmapNegativeCache {
+    static CACHE: std::sync::OnceLock<PortmapNegativeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns `true` if the current physical LAN interface set recently failed NAT-PMP/PCP/UPnP
+/// probing within the negative-cache TTL, allowing short-lived client-only endpoints to skip
+/// redundant 550ms SSDP/NAT-PMP scans and 180ms `current_or_wait` stalls on non-UPnP networks.
+pub fn is_lan_portmap_recently_unavailable() -> bool {
+    let ifaces = discover_physical_lan_interfaces();
+    if ifaces.is_empty() {
+        return true;
+    }
+    let fp = lan_subnet_fingerprint(&ifaces);
+    let guard = portmap_negative_cache().lock();
+    guard.as_ref().is_some_and(|(cached_fp, at)| {
+        *cached_fp == fp && at.elapsed() < PORTMAP_UNAVAILABLE_CACHE_TTL
+    })
+}
+
+fn record_lan_portmap_probe_outcome(ifaces: &[PhysicalLanIface], mapped: bool) {
+    let mut guard = portmap_negative_cache().lock();
+    if mapped {
+        *guard = None;
+    } else if !ifaces.is_empty() {
+        *guard = Some((lan_subnet_fingerprint(ifaces), std::time::Instant::now()));
+    }
+}
+
+/// Clear the per-LAN-subnet negative port-mapping cache (e.g. on manual network refresh).
+pub fn clear_portmap_negative_cache() {
+    *portmap_negative_cache().lock() = None;
+}
+
 /// Discover and establish a UDP router port mapping across all active physical LAN interfaces
 /// by racing PCP v2 / NAT-PMP (`:5351`) and UPnP IGD (`SSDP` + `SOAP`) concurrently.
 pub async fn acquire_best_lan_port_mapping(internal_port: u16) -> Option<ActivePortMapping> {
@@ -1547,6 +1605,7 @@ async fn acquire_best_lan_port_mapping_cancellable(
     if raw_ifaces.is_empty() {
         return None;
     }
+    let probe_ifaces_snapshot = raw_ifaces.clone();
 
     // Deduplicate physical interfaces sharing the exact same LAN subnet (e.g. Wi-Fi + Ethernet
     // both connected to `10.0.0.0/24`) so we never send conflicting `NewInternalClient` mappings
@@ -1636,6 +1695,7 @@ async fn acquire_best_lan_port_mapping_cancellable(
                 if let Some(prev_fb) = double_nat_fallback.take() {
                     release_port_mapping(&prev_fb).await;
                 }
+                record_lan_portmap_probe_outcome(&probe_ifaces_snapshot, true);
                 return Some(mapped);
             }
             // Keep double-NAT / CGNAT router mapping as fallback (still turns double-NAT into single-NAT!)
@@ -1652,6 +1712,7 @@ async fn acquire_best_lan_port_mapping_cancellable(
         }
         return None;
     }
+    record_lan_portmap_probe_outcome(&probe_ifaces_snapshot, double_nat_fallback.is_some());
     double_nat_fallback
 }
 
@@ -1812,6 +1873,16 @@ impl PortMapHandle {
                     .await
             },
         )
+    }
+
+    /// Spawn a background port-mapping task for outbound-only client endpoints, immediately
+    /// skipping redundant router probing if the current physical LAN subnet recently returned
+    /// `Unavailable` (avoids 180ms `current_or_wait` stalls on corporate/mobile/non-UPnP networks).
+    pub fn spawn_for_client_if_runtime(internal_port: u16) -> Option<Arc<Self>> {
+        if is_lan_portmap_recently_unavailable() {
+            return None;
+        }
+        Self::spawn_if_runtime(internal_port)
     }
 
     fn spawn_with_acquirer_and_renew_interval<F, Fut>(
@@ -1978,6 +2049,7 @@ impl PortMapHandle {
 
     /// Wake the background mapper to re-acquire/refresh immediately (e.g. after network roaming).
     pub fn trigger_refresh(&self) {
+        clear_portmap_negative_cache();
         if !self.closed.load(Ordering::Acquire) {
             if self.active.lock().is_none() {
                 let _ = self.status_tx.send(PortMapStatus::Pending);
@@ -2046,16 +2118,36 @@ mod tests {
         assert!(!gws.contains(&Ipv4Addr::new(192, 168, 31, 88)));
 
         // Public IPv4 vs RFC 1918 / CGNAT / Loopback / Link-Local / Fake-IP
-        assert!(is_globally_routable_public_ipv4(Ipv4Addr::new(223, 116, 224, 218)));
-        assert!(is_globally_routable_public_ipv4(Ipv4Addr::new(203, 0, 113, 45)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(192, 168, 1, 1)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(172, 20, 0, 1)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(100, 64, 12, 9)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(100, 126, 10, 20)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
-        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_globally_routable_public_ipv4(Ipv4Addr::new(
+            223, 116, 224, 218
+        )));
+        assert!(is_globally_routable_public_ipv4(Ipv4Addr::new(
+            203, 0, 113, 45
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            192, 168, 1, 1
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            10, 0, 0, 1
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            172, 20, 0, 1
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            100, 64, 12, 9
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            100, 126, 10, 20
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            127, 0, 0, 1
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            169, 254, 1, 2
+        )));
+        assert!(!is_globally_routable_public_ipv4(Ipv4Addr::new(
+            198, 18, 0, 1
+        )));
 
         // SSRF check enforces strict local RFC 1918 subnet boundary
         assert!(validate_upnp_target_ip(
@@ -2169,7 +2261,11 @@ mod tests {
                     let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
                     let int_port = u16::from_be_bytes([buf[40], buf[41]]);
                     if lifetime == 0 {
-                        assert_eq!(Some(nonce), first_nonce, "PCP release must reuse 96-bit nonce");
+                        assert_eq!(
+                            Some(nonce),
+                            first_nonce,
+                            "PCP release must reuse 96-bit nonce"
+                        );
                         if let Some(tx) = rel_tx.take() {
                             let _ = tx.send((nonce, int_port, lifetime));
                         }
@@ -2431,7 +2527,8 @@ mod tests {
         assert_eq!(locs, vec![location_url.clone()]);
 
         // 2. Oversized >128 KiB XML response MUST be rejected by bounded HTTP client
-        let oversized_url = parse_http_ipv4_url(&format!("http://{http_addr}/oversized.xml")).unwrap();
+        let oversized_url =
+            parse_http_ipv4_url(&format!("http://{http_addr}/oversized.xml")).unwrap();
         assert!(
             http_request_bounded(
                 Ipv4Addr::LOCALHOST,
@@ -2480,9 +2577,8 @@ mod tests {
             "matching public STUN IP must validate UPnP candidate even when outbound NAT is symmetric"
         );
 
-        let mismatched_double_nat_stun = crate::stun::summarize_stun_observations(vec![
-            "198.51.100.250:55111".parse().unwrap(),
-        ]);
+        let mismatched_double_nat_stun =
+            crate::stun::summarize_stun_observations(vec!["198.51.100.250:55111".parse().unwrap()]);
         assert_eq!(
             mapping.validated_public_addr(Some(&mismatched_double_nat_stun)),
             None,
@@ -2575,7 +2671,8 @@ mod tests {
                                 <controlURL>ctl/ppp</controlURL>\
                               </service>\
                             </serviceList></device></root>";
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n{xml}");
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n{xml}");
                         let _ = stream.write_all(resp.as_bytes()).await;
                         // Hold connection open for 3s to simulate broken embedded keep-alive HTTP daemon!
                         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2644,7 +2741,9 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         let mapped = map_upnp_igd_from_location(&lo_iface, &loc_url, 29021, 29021, 3600)
             .await
-            .expect("falls back from disconnected WANIPConnection(0.0.0.0) to active WANPPPConnection");
+            .expect(
+                "falls back from disconnected WANIPConnection(0.0.0.0) to active WANPPPConnection",
+            );
         assert!(t0.elapsed() < Duration::from_millis(400));
         assert_eq!(mapped.protocol, PortMapProtocol::UpnpPppV1);
         assert_eq!(mapped.external_ip, Ipv4Addr::new(203, 0, 113, 188));

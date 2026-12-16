@@ -43,6 +43,30 @@ pub fn connect_signaling(
     )?))
 }
 
+/// Speculatively pre-open (and authenticate) a WSS signaling connection for `(room, ns_id)`
+/// before the user clicks Connect (e.g. on ticket paste or history card hover), saving 3–4
+/// serial RTTs (TCP + TLS + WS Upgrade + Ed25519 challenge) on the critical dial path.
+pub fn prewarm_signaling_room(
+    address: &str,
+    identity: &crate::NodeIdentity,
+    room: &str,
+    namespace_id: Option<&str>,
+) {
+    cloudflare::prewarm_room(address, identity, room, namespace_id);
+}
+
+/// Connect to WSS signaling for a specific `(room, ns_id)`, transparently reusing an already-open
+/// (or in-flight) speculative prewarmed WebSocket if available and still live.
+pub async fn connect_signaling_for_room(
+    address: &str,
+    identity: &crate::NodeIdentity,
+    room: &str,
+    namespace_id: Option<&str>,
+    dial_timeout: Option<Duration>,
+) -> Result<Arc<dyn RendezvousTransport>> {
+    cloudflare::connect_or_take_prewarmed(address, identity, room, namespace_id, dial_timeout).await
+}
+
 pub async fn probe_signal_rtt_ms(address: &str, timeout: Duration) -> Result<u64> {
     tokio::time::timeout(timeout, cloudflare::Endpoint::new(address)?.probe())
         .await
@@ -200,6 +224,33 @@ pub trait RendezvousTransport: Send + Sync + 'static {
     fn subscribe<'a>(&'a self, topic: &'a str) -> BoxFuture<'a, Result<mpsc::Receiver<Vec<u8>>>>;
 
     fn publish<'a>(&'a self, topic: &'a str, payload: Vec<u8>) -> BoxFuture<'a, Result<()>>;
+
+    /// If this transport was speculatively pre-opened for a specific 16-hex `session_nonce`,
+    /// return that nonce so `connect_via_rendezvous` binds straight onto the ready socket in 0ms.
+    fn prewarmed_session_nonce(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional pre-connection hook (e.g. warming a room-agnostic Keep-Alive HTTPS connection in
+    /// parallel with STUN candidate gathering before calling `exchange_direct`).
+    fn prepare_direct<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Optional 1-RTT single-request Offer->Answer exchange (e.g. `POST /v2/dial` or `/v1/dial`
+    /// over a warm Keep-Alive TLS connection).
+    /// - `Ok(Some(answer_bytes))`: direct 1-RTT signaling succeeded!
+    /// - `Ok(None)`: server does not support `/dial` or clock skew requires interactive challenge;
+    ///   caller seamlessly falls back to standard `subscribe` + `publish` WebSocket flow.
+    fn exchange_direct<'a>(
+        &'a self,
+        _offer_topic: &'a str,
+        _session_nonce: &'a str,
+        _offer_payload: &'a [u8],
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Deterministic in-memory pub/sub broker for zero-flake offline P2P hole-punching tests.
@@ -247,6 +298,23 @@ impl RendezvousTransport for InMemoryRendezvousBroker {
             let _ = sender.send(payload);
             Ok(())
         })
+    }
+}
+
+/// Pre-initialize the process-wide `rustls::ClientConfig` (OS native root CA keychain scan),
+/// warm DNS, and optionally open a room-agnostic Keep-Alive TLS 1.3 connection to the signaling
+/// origin so the very first `POST /v2/dial` executes in 1 single RTT with zero TCP/TLS setup cost.
+pub fn prewarm_signal_tls(broker_address: Option<&str>) {
+    let broker_owned = broker_address.map(ToString::to_string);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(build_signal_tls).await;
+            if let Some(broker) = broker_owned {
+                cloudflare::prewarm_origin_tls(&broker).await;
+            }
+        });
+    } else {
+        let _ = build_signal_tls();
     }
 }
 

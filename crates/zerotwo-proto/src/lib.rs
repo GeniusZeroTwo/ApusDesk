@@ -791,12 +791,32 @@ pub enum DropAction {
     CopiedFiles,
 }
 
+/// Optional initial live-stream settings piggybacked inside `RpcRequest::Authenticate`
+/// so compatible agents start screen capture + hardware H.264 encoding immediately upon
+/// authentication (eliminating 1 full RTT before Frame 0). Older agents ignore this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialLiveStreamConfig {
+    pub monitor_id: Option<u32>,
+    pub fps: u8,
+    pub max_dimension: u32,
+    pub quality: u8,
+    pub codec: LiveMediaCodec,
+    #[serde(default)]
+    pub prefer_uni_stream: bool,
+    #[serde(default)]
+    pub hide_cursor: bool,
+    #[serde(default)]
+    pub supports_gop_stream: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum RpcRequest {
     Authenticate {
         pairing_token: String,
         client_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_stream: Option<InitialLiveStreamConfig>,
     },
     Ping {
         client_time_ms: u64,
@@ -916,6 +936,8 @@ pub enum RpcRequest {
 pub enum RpcResponse {
     AuthOk {
         system: SystemInfo,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live_stream_started: bool,
     },
     Pong {
         client_time_ms: u64,
@@ -2229,7 +2251,7 @@ mod tests {
         let upgraded_decoded: RpcResponse = rmp_serde::from_slice(&legacy_bytes)
             .expect("v0.3.1 controller must decode legacy v0.3.0 binary SocketAddr map in AuthOk");
         let sys = match upgraded_decoded {
-            RpcResponse::AuthOk { system } => system,
+            RpcResponse::AuthOk { system, .. } => system,
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(sys.virtual_ips.len(), 2);
@@ -2251,13 +2273,14 @@ mod tests {
         let (mut tx, mut rx) = tokio::io::duplex(8192);
         let v031_auth_ok = RpcResponse::AuthOk {
             system: sys.clone(),
+            live_stream_started: false,
         };
         write_frame(&mut tx, &v031_auth_ok).await.unwrap();
         let roundtripped: RpcResponse = read_frame(&mut rx)
             .await
             .expect("v0.3.1 AuthOk with virtual_ips must roundtrip over MessagePack");
         match roundtripped {
-            RpcResponse::AuthOk { system } => {
+            RpcResponse::AuthOk { system, .. } => {
                 assert_eq!(system.virtual_ips, sys.virtual_ips);
             }
             other => panic!("unexpected: {other:?}"),
@@ -2266,6 +2289,7 @@ mod tests {
         // Also verify v0.3.1 Host -> un-upgraded v0.3.0 Controller decodes cleanly!
         let v031_bytes = rmp_serde::to_vec_named(&RpcResponse::AuthOk {
             system: sys.clone(),
+            live_stream_started: false,
         })
         .unwrap();
         let v030_controller_decoded: LegacyV030RpcResponse = rmp_serde::from_slice(&v031_bytes)
@@ -2323,9 +2347,8 @@ mod tests {
         let decoded = UniMediaFrame::decode_bytes(bytes.clone()).expect("decode UniMediaFrame");
         assert_eq!(decoded, frame);
         // Verify `decode_bytes` slices payload rects directly out of `bytes` with zero copies!
-        let expected_r0_ptr = unsafe {
-            base_ptr.add(UniMediaFrame::HEADER_LEN + UniMediaFrame::RECT_HEADER_LEN)
-        };
+        let expected_r0_ptr =
+            unsafe { base_ptr.add(UniMediaFrame::HEADER_LEN + UniMediaFrame::RECT_HEADER_LEN) };
         assert!(
             std::ptr::eq(decoded.rects[0].data.as_ptr(), expected_r0_ptr),
             "UniMediaFrame::decode_bytes must zero-copy slice rect payload via Bytes::slice"
@@ -2367,7 +2390,9 @@ mod tests {
 
         // 2. Reproduce exact v0.5.9 ZTM2 decoder to prove v0.6.0 video+cursor frames remain 100%
         //    decodable by older v0.5.9 controllers AND v0.5.9 frames decode cleanly on v0.6.0!
-        fn decode_legacy_v059_ztm2(buf: &[u8]) -> Result<(u32, bool, Vec<MediaRect>), &'static str> {
+        fn decode_legacy_v059_ztm2(
+            buf: &[u8],
+        ) -> Result<(u32, bool, Vec<MediaRect>), &'static str> {
             if buf.len() < 16 || &buf[0..4] != b"ZTM2" {
                 return Err("bad header");
             }

@@ -63,6 +63,31 @@ pub fn is_ula_ipv6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
+fn is_local_virtual_hypervisor_iface(if_name: &str) -> bool {
+    let lower = if_name.to_ascii_lowercase();
+    lower.starts_with("vethernet (wsl")
+        || lower.starts_with("vethernet (default switch")
+        || lower.starts_with("vethernet (nat")
+        || lower.contains("vmware network adapter vmnet")
+        || lower.starts_with("vmnet")
+        || lower.contains("virtualbox host-only")
+        || lower.starts_with("vboxnet")
+        || lower.contains("npcap loopback")
+        || lower == "docker0"
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("podman")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("anpi")
+        || lower.starts_with("bridge")
+        || lower.starts_with("vmenet")
+        || lower == "ap1"
+}
+
 fn detect_overlay_from_ifname(if_name: &str) -> Option<OverlayProvider> {
     let lower = if_name.to_ascii_lowercase();
     if lower.starts_with("tailscale") || lower.contains("tailscale") {
@@ -164,7 +189,14 @@ pub fn classify_interface_ip_with_flags(
                 return Some(CandidateKind::VirtualOverlay { provider });
             }
 
-            // 5. Physical LAN private IPv4 (`10/8`, `172.16/12`, `192.168/16`) or public IPv4 NIC
+            // 5. Filter out non-routable local VM/hypervisor/container/Apple-internal adapters
+            //    (WSL vEthernet, VMnet, VirtualBox Host-Only, Docker/bridge, awdl0/llw0/anpi*)
+            //    so tickets are not polluted with dead LAN candidates.
+            if is_local_virtual_hypervisor_iface(if_name) {
+                return None;
+            }
+
+            // 6. Physical LAN private IPv4 (`10/8`, `172.16/12`, `192.168/16`) or public IPv4 NIC
             Some(CandidateKind::Lan)
         }
         IpAddr::V6(v6) => {
@@ -187,6 +219,9 @@ pub fn classify_interface_ip_with_flags(
                 return Some(CandidateKind::VirtualOverlay {
                     provider: OverlayProvider::GenericTun,
                 });
+            }
+            if is_local_virtual_hypervisor_iface(if_name) {
+                return None;
             }
             if is_global_unicast_ipv6(v6) {
                 return Some(CandidateKind::PublicIpv6);
@@ -335,6 +370,36 @@ fn snapshot_local_iface_subnets() -> Vec<LocalIfaceSubnet> {
     }
     *CACHE.lock() = Some((Instant::now(), list.clone()));
     list
+}
+
+/// Returns `true` if `ip` belongs to the same active physical LAN subnet as one of this
+/// machine's local interfaces (or loopback).
+pub(crate) fn is_same_local_lan_subnet(ip: IpAddr) -> bool {
+    let norm = normalize_ip(ip);
+    if norm.is_loopback() {
+        return true;
+    }
+    matches!(
+        match_ip_against_subnets(norm, &snapshot_local_iface_subnets()),
+        Some(CandidateKind::Lan)
+    )
+}
+
+/// Returns `true` if this machine currently has an active Virtual Overlay interface matching
+/// `provider` or covering `ip`'s subnet (so dialing that overlay candidate is genuinely routable).
+pub(crate) fn has_local_overlay_for(ip: IpAddr, provider: OverlayProvider) -> bool {
+    let norm = normalize_ip(ip);
+    let subnets = snapshot_local_iface_subnets();
+    if matches!(
+        match_ip_against_subnets(norm, &subnets),
+        Some(CandidateKind::VirtualOverlay { .. })
+    ) {
+        return true;
+    }
+    subnets.iter().any(|s| {
+        matches!(s.kind, CandidateKind::VirtualOverlay { provider: p } if p == provider)
+            && (s.ip.is_ipv4() == norm.is_ipv4())
+    })
 }
 
 /// Returns `true` if `ip` currently belongs to a local `VirtualOverlay` interface on this machine
@@ -564,11 +629,7 @@ mod tests {
             None
         );
         assert_eq!(
-            classify_interface_ip_with_flags(
-                "utun4",
-                "fdfe:dcba:9876::1".parse().unwrap(),
-                true
-            ),
+            classify_interface_ip_with_flags("utun4", "fdfe:dcba:9876::1".parse().unwrap(), true),
             None
         );
     }
@@ -636,5 +697,34 @@ mod tests {
             match_ip_against_subnets("111.206.174.2".parse().unwrap(), &subnets),
             None
         );
+
+        // Local hypervisor / container / Apple P2P bridges must be filtered out from LAN
+        for dead_nic in [
+            "vEthernet (WSL (Hyper-V firewall))",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "docker0",
+            "br-abcdef123456",
+            "awdl0",
+            "llw0",
+            "anpi0",
+            "bridge100",
+            "vmenet0",
+        ] {
+            assert_eq!(
+                classify_interface_ip(dead_nic, "172.24.160.1".parse().unwrap()),
+                None,
+                "hypervisor/local bridge {dead_nic} must not pollute LAN candidates"
+            );
+        }
+        // Legitimate physical NICs remain classified as Lan
+        for phys_nic in ["en0", "eth0", "WLAN", "以太网"] {
+            assert_eq!(
+                classify_interface_ip(phys_nic, "192.168.1.50".parse().unwrap()),
+                Some(CandidateKind::Lan),
+                "physical NIC {phys_nic} must stay Lan"
+            );
+        }
     }
 }

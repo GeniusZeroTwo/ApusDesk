@@ -41,17 +41,19 @@ use zerotwo_mcp::{
     RemoteBackend, default_hub_descriptor_path, sanitize_inbound_remote_clipboard, serve_mcp_stdio,
 };
 use zerotwo_net::{
-    NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession, ZeroTwoEndpoint, discover_lan_peers,
-    discover_local_candidates, is_legacy_builtin_relay_ipv4, probe_signal_rtt_ms,
-    public_signal_address, validate_signal_endpoint,
+    DEFAULT_PUBLIC_STUN_SERVERS, NodeIdentity, VirtualMeshConfig, ZeroTwoClientSession,
+    ZeroTwoEndpoint, discover_lan_peers, discover_local_candidates,
+    is_immediate_unpunched_candidate, is_legacy_builtin_relay_ipv4, prewarm_signal_tls,
+    prewarm_signaling_room, probe_signal_rtt_ms, public_signal_address,
+    resolve_effective_ticket_broker, resolve_effective_ticket_namespace, validate_signal_endpoint,
 };
 use zerotwo_proto::{
     ActionSource, AgentEvent, CandidateAddr, ConnectionTicket, CoordSpace, CursorPositionDatagram,
     CursorShapeDatagram, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, FastPointerDatagram,
-    FastScrollDatagram, KeyboardCommand, LanDiscoveredPeer, LiveMediaCodec, MediaFrameReassembler,
-    MediaRect, MediaStatsDatagram, MouseButtonKind, MouseCommand, PermissionLevel,
-    RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, UniMediaStreamKind,
-    drain_uni_media_stream, seq_is_newer, seq_is_older_or_equal,
+    FastScrollDatagram, InitialLiveStreamConfig, KeyboardCommand, LanDiscoveredPeer,
+    LiveMediaCodec, MediaFrameReassembler, MediaRect, MediaStatsDatagram, MouseButtonKind,
+    MouseCommand, PermissionLevel, RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo,
+    UniMediaFrame, UniMediaStreamKind, drain_uni_media_stream, seq_is_newer, seq_is_older_or_equal,
 };
 use zerotwo_update::{
     DEFAULT_UPDATE_BASE_URL, HotUpdateClient, PQ_SIGNATURE_ALGORITHM, PersistedUpdateSettings,
@@ -59,8 +61,7 @@ use zerotwo_update::{
     UpdateProgressEvent, VerifiedPendingUpdate, WAIT_FOR_APUSDESK_PREFIX,
     apply_verified_update_and_spawn, cleanup_stale_update_files, current_platform_key,
     embedded_pq_pubkey_b64, load_update_settings_in, parse_pq_public_key,
-    pq_pubkey_fingerprint_hex, save_update_settings_in, url_host_label,
-    wait_for_previous_instance,
+    pq_pubkey_fingerprint_hex, save_update_settings_in, url_host_label, wait_for_previous_instance,
 };
 
 struct GuiSessionWorkers {
@@ -98,6 +99,19 @@ impl Default for LiveStreamPrefs {
 }
 
 impl LiveStreamPrefs {
+    fn to_initial_config(self) -> InitialLiveStreamConfig {
+        InitialLiveStreamConfig {
+            monitor_id: self.monitor_id,
+            fps: self.fps.clamp(1, 60),
+            max_dimension: self.max_dimension.clamp(480, 7680),
+            quality: self.quality.clamp(25, 98),
+            codec: self.codec,
+            prefer_uni_stream: true,
+            hide_cursor: self.hide_cursor,
+            supports_gop_stream: true,
+        }
+    }
+
     fn configure(self) -> RpcRequest {
         RpcRequest::ConfigureLiveStream {
             enabled: true,
@@ -268,7 +282,9 @@ impl MediaFrameInbox {
             }
             let conn_id = queue.active_conn_id;
             let waiter = Arc::new(tokio::sync::Notify::new());
-            queue.waiting_pulls.push_back((conn_id, Arc::downgrade(&waiter)));
+            queue
+                .waiting_pulls
+                .push_back((conn_id, Arc::downgrade(&waiter)));
             (conn_id, waiter)
         };
         let _ = tokio::time::timeout(Duration::from_millis(100), waiter.notified()).await;
@@ -399,9 +415,7 @@ impl MediaFrameInbox {
         if should_wake {
             self.wakeup_armed = true;
             self.wakeup_armed_at = Some(now);
-            if !watchdog_expired
-                && let Some(waiter) = self.pop_next_live_waiter()
-            {
+            if !watchdog_expired && let Some(waiter) = self.pop_next_live_waiter() {
                 waiter.notify_one();
                 return (false, need_pli);
             }
@@ -567,10 +581,36 @@ impl MediaFrameInbox {
     }
 }
 
+struct WarmClientEndpoint {
+    ep: ZeroTwoEndpoint,
+    last_warmed: Arc<Mutex<Instant>>,
+    keepalive_task: JoinHandle<()>,
+}
+
+impl WarmClientEndpoint {
+    fn close_now(self, reason: &[u8]) {
+        self.keepalive_task.abort();
+        self.ep.shutdown_port_mapping_sync();
+        self.ep.quinn_endpoint().close(0u32.into(), reason);
+    }
+}
+
+// Router lease deletion may take hundreds of milliseconds. Keep it off both the
+// first-frame path and the retry path while still closing the losing QUIC socket now.
+fn retire_dial_endpoint(ep: &ZeroTwoEndpoint, reason: &'static [u8]) {
+    ep.quinn_endpoint().close(0u32.into(), reason);
+    let ep = ep.clone();
+    tauri::async_runtime::spawn(async move {
+        ep.shutdown_port_mapping().await;
+    });
+}
+
 struct ControllerAppState {
     hub_path: PathBuf,
     history_path: PathBuf,
     settings_path: PathBuf,
+    client_identity_path: PathBuf,
+    client_identity: Mutex<Option<NodeIdentity>>,
     history_lock: Mutex<()>,
     app_handle: Arc<Mutex<Option<AppHandle>>>,
     ipc_hub_init: tokio::sync::Mutex<()>,
@@ -584,7 +624,9 @@ struct ControllerAppState {
     hosted_agent_status: Mutex<Option<HostedAgentStatus>>,
     hosted_agent_handle: Mutex<Option<HostedAgentHandle>>,
     mesh_settings: Mutex<PersistedMeshSettings>,
-    warm_client_ep: Mutex<Option<(Instant, ZeroTwoEndpoint)>>,
+    warm_client_ep: Mutex<Option<WarmClientEndpoint>>,
+    prewarm_busy: AtomicBool,
+    last_user_activity: Mutex<Instant>,
     p2p_upgrade_task: Mutex<Option<JoinHandle<()>>>,
     live_stream_prefs: Mutex<LiveStreamPrefs>,
     media_inbox: Arc<Mutex<MediaFrameInbox>>,
@@ -694,6 +736,8 @@ struct SavedConnectionEntry {
     #[serde(default)]
     pinned: bool,
     last_connected_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cached_direct_candidates: Vec<CandidateAddr>,
 }
 
 const MAX_CONNECTION_HISTORY: usize = 32;
@@ -755,6 +799,55 @@ fn build_history_entry_id(
     }
 }
 
+fn merge_history_candidates(
+    ticket: &mut ConnectionTicket,
+    history: &[SavedConnectionEntry],
+    now_ms: u64,
+) {
+    let Some(fp) = ticket
+        .cert_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|fp| !fp.is_empty())
+    else {
+        return;
+    };
+    let mut learned = Vec::new();
+    'entries: for entry in history {
+        if !entry
+            .cert_fingerprint
+            .as_deref()
+            .is_some_and(|saved| saved.trim().eq_ignore_ascii_case(fp))
+        {
+            continue;
+        }
+        let age_ms = now_ms.saturating_sub(entry.last_connected_ms);
+        if age_ms > 7 * 86_400_000 {
+            continue;
+        }
+        for c in &entry.cached_direct_candidates {
+            // A fresh ticket's classification wins, especially if a formerly mapped
+            // address has become an ordinary unmapped STUN candidate.
+            if (matches!(c.kind, zerotwo_proto::CandidateKind::StunReflexive { .. })
+                && age_ms > 1_800_000)
+                || is_legacy_builtin_relay_ipv4(c.addr.ip())
+                || !is_immediate_unpunched_candidate(c)
+                || ticket.candidates.iter().chain(&learned).any(|e| {
+                    zerotwo_net::normalize_socket_addr(e.addr)
+                        == zerotwo_net::normalize_socket_addr(c.addr)
+                })
+            {
+                continue;
+            }
+            learned.push(c.clone());
+            if learned.len() == 6 {
+                break 'entries;
+            }
+        }
+    }
+    ticket.candidates.splice(..0, learned);
+}
+
 fn upsert_history_list(
     entries: &mut Vec<SavedConnectionEntry>,
     params: &ConnectParams,
@@ -809,6 +902,16 @@ fn upsert_history_list(
         None
     };
 
+    let safe_cached: Vec<CandidateAddr> = info
+        .cached_direct_candidates
+        .iter()
+        .filter(|c| {
+            !is_legacy_builtin_relay_ipv4(c.addr.ip()) && is_immediate_unpunched_candidate(c)
+        })
+        .take(6)
+        .cloned()
+        .collect();
+
     if let Some(existing) = entries.iter_mut().find(|e| e.id == id) {
         if !info.device_name.trim().is_empty() {
             existing.device_name = info.device_name.clone();
@@ -828,6 +931,7 @@ fn upsert_history_list(
         }
         existing.rendezvous = params.rendezvous;
         existing.last_connected_ms = now_ms;
+        existing.cached_direct_candidates = safe_cached;
     } else {
         entries.push(SavedConnectionEntry {
             id,
@@ -847,6 +951,7 @@ fn upsert_history_list(
             rendezvous: params.rendezvous,
             pinned: false,
             last_connected_ms: now_ms,
+            cached_direct_candidates: safe_cached,
         });
     }
     sort_and_trim_history(entries);
@@ -855,12 +960,15 @@ fn upsert_history_list(
 #[derive(Debug, Serialize)]
 struct ConnectedSessionInfo {
     device_name: String,
+    used_zero_rtt: bool,
     remote_addr: String,
     path_label: String,
     cert_fingerprint: String,
     rtt_ms: u64,
     ipc_hub_path: String,
     system: Option<SystemInfo>,
+    #[serde(skip)]
+    cached_direct_candidates: Vec<CandidateAddr>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1137,10 +1245,16 @@ impl ControllerAppState {
         mesh_settings: PersistedMeshSettings,
     ) -> Self {
         let saved = load_app_settings_from(&settings_path);
+        let client_identity_path = settings_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("client_identity.json");
         Self {
             hub_path,
             history_path,
             settings_path,
+            client_identity_path,
+            client_identity: Mutex::new(None),
             history_lock: Mutex::new(()),
             app_handle: Arc::new(Mutex::new(None)),
             ipc_hub_init: tokio::sync::Mutex::new(()),
@@ -1155,6 +1269,8 @@ impl ControllerAppState {
             hosted_agent_handle: Mutex::new(None),
             mesh_settings: Mutex::new(mesh_settings),
             warm_client_ep: Mutex::new(None),
+            prewarm_busy: AtomicBool::new(false),
+            last_user_activity: Mutex::new(Instant::now()),
             p2p_upgrade_task: Mutex::new(None),
             live_stream_prefs: Mutex::new(LiveStreamPrefs::default()),
             media_inbox: Arc::new(Mutex::new(MediaFrameInbox::default())),
@@ -1245,13 +1361,52 @@ impl ControllerAppState {
         self.mesh_settings.lock().to_virtual_mesh_config()
     }
 
+    fn note_user_activity(&self) {
+        *self.last_user_activity.lock() = Instant::now();
+    }
+
+    /// Reuse a persisted/process-scoped client `NodeIdentity` (`~/.apusdesk/client_identity.json`,
+    /// distinct from `agent_identity.json` so localhost self-connects keep unique endpoint tags)
+    /// to eliminate repeated `rcgen` X.509 certgen on every dial and preserve a stable device key
+    /// for WSS authentication and TLS 1.3 session resumption.
+    fn get_or_init_client_identity(&self) -> Result<NodeIdentity, String> {
+        let mut slot = self.client_identity.lock();
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.clone());
+        }
+        let id = NodeIdentity::load_or_generate(&self.client_identity_path)
+            .or_else(|_| NodeIdentity::generate())
+            .map_err(|e| format!("failed initializing client identity: {e:#}"))?;
+        *slot = Some(id.clone());
+        Ok(id)
+    }
+
     fn spawn_client_endpoint_prewarmer(self: &Arc<Self>) {
-        if self.warm_client_ep.lock().is_some() {
+        const MAX_PREWARM_AGE: Duration = Duration::from_secs(24);
+        const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(18);
+        const IDLE_RETIRE_TIMEOUT: Duration = Duration::from_secs(180);
+
+        if self.explicit_quit.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let wanted_cfg = self.current_virtual_mesh_config();
+        {
+            let guard = self.warm_client_ep.lock();
+            if let Some(existing) = guard.as_ref()
+                && existing.last_warmed.lock().elapsed() < MAX_PREWARM_AGE
+                && existing.ep.virtual_mesh_config() == wanted_cfg
+            {
+                return;
+            }
+        }
+        if self.prewarm_busy.swap(true, Ordering::AcqRel) {
             return;
         }
         let st = self.clone();
         tauri::async_runtime::spawn(async move {
-            let Ok(identity) = NodeIdentity::generate() else {
+            let _busy = ResetBusyGuard(&st.prewarm_busy);
+            let Ok(identity) = st.get_or_init_client_identity() else {
                 return;
             };
             let Ok(ep) = ZeroTwoEndpoint::bind_client_only(0, identity) else {
@@ -1265,14 +1420,77 @@ impl ControllerAppState {
             )
             .await;
 
+            let last_warmed = Arc::new(Mutex::new(Instant::now()));
+            let ka_st = st.clone();
+            let ka_ep = ep.clone();
+            let ka_warmed = last_warmed.clone();
+            let ka_cfg = mesh_cfg.clone();
+            let ep_port = ep.bound_port().unwrap_or(0);
+            let keepalive_task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(KEEPALIVE_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await; // consume immediate tick
+                loop {
+                    ticker.tick().await;
+                    if ka_st.explicit_quit.load(Ordering::Acquire)
+                        || ka_st.shutting_down.load(Ordering::Acquire)
+                        || ka_st.current_virtual_mesh_config() != ka_cfg
+                    {
+                        break;
+                    }
+                    // Retire silently when user has been idle/minimized in tray >3 min so we
+                    // avoid background network wakeups; window focus re-spawns immediately.
+                    if ka_st.last_user_activity.lock().elapsed() >= IDLE_RETIRE_TIMEOUT {
+                        let retired = {
+                            let mut slot = ka_st.warm_client_ep.lock();
+                            if slot
+                                .as_ref()
+                                .is_some_and(|w| w.ep.bound_port().unwrap_or(0) == ep_port)
+                            {
+                                slot.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(w) = retired {
+                            w.ep.shutdown_port_mapping_sync();
+                            w.ep.quinn_endpoint()
+                                .close(0u32.into(), b"idle_prewarm_retired");
+                        }
+                        break;
+                    }
+                    // Lightweight 20-byte RFC 5389 STUN refresh keeps NAT conntrack + 35s
+                    // `stun_cache` hot without waiting for cold probes on click!
+                    let rep = ka_ep
+                        .punch_socket()
+                        .probe_stun_servers(DEFAULT_PUBLIC_STUN_SERVERS, Duration::from_millis(450))
+                        .await;
+                    if !rep.reflexive_addrs.is_empty() {
+                        *ka_warmed.lock() = Instant::now();
+                    }
+                }
+            });
+
             let mut slot = st.warm_client_ep.lock();
-            if slot.is_none()
-                && !st.explicit_quit.load(Ordering::Acquire)
+            if slot.as_ref().is_none_or(|w| {
+                w.last_warmed.lock().elapsed() >= MAX_PREWARM_AGE
+                    || w.ep.virtual_mesh_config() != mesh_cfg
+            }) && !st.explicit_quit.load(Ordering::Acquire)
+                && !st.shutting_down.load(Ordering::Acquire)
                 && st.current_virtual_mesh_config() == mesh_cfg
             {
-                *slot = Some((Instant::now(), ep));
+                let old = slot.replace(WarmClientEndpoint {
+                    ep,
+                    last_warmed,
+                    keepalive_task,
+                });
+                drop(slot);
+                if let Some(old) = old {
+                    old.close_now(b"replaced_stale_prewarm");
+                }
             } else {
                 drop(slot);
+                keepalive_task.abort();
                 ep.shutdown_port_mapping_sync();
                 ep.quinn_endpoint().close(0u32.into(), b"stale_prewarm");
             }
@@ -1281,7 +1499,7 @@ impl ControllerAppState {
 
     fn create_fresh_client_endpoint(&self) -> Result<ZeroTwoEndpoint, String> {
         let wanted_cfg = self.current_virtual_mesh_config();
-        let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
+        let identity = self.get_or_init_client_identity()?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, identity)
             .map_err(|e| format!("failed binding local UDP endpoint: {e:#}"))?;
         ep.set_virtual_mesh_config(wanted_cfg);
@@ -1289,18 +1507,21 @@ impl ControllerAppState {
     }
 
     fn take_or_create_client_endpoint(self: &Arc<Self>) -> Result<ZeroTwoEndpoint, String> {
-        const MAX_PREWARM_AGE: Duration = Duration::from_secs(12);
+        const MAX_PREWARM_AGE: Duration = Duration::from_secs(24);
+        self.note_user_activity();
         let wanted_cfg = self.current_virtual_mesh_config();
         let prewarmed = self.warm_client_ep.lock().take();
         self.spawn_client_endpoint_prewarmer();
-        if let Some((warmed_at, ep)) = prewarmed {
-            // Never reuse a prewarmed UDP socket that sat idle >12s, because home router / OpenWrt
-            // / CGNAT UDP mappings expire after ~20-30s of silence and cause Attempt 1 to fail!
-            if warmed_at.elapsed() < MAX_PREWARM_AGE && ep.virtual_mesh_config() == wanted_cfg {
-                return Ok(ep);
+        if let Some(warm) = prewarmed {
+            warm.keepalive_task.abort();
+            // Never reuse a prewarmed UDP socket whose last STUN keepalive is >24s old, because
+            // home router / OpenWrt / CGNAT UDP mappings expire after ~25-30s of silence.
+            if warm.last_warmed.lock().elapsed() < MAX_PREWARM_AGE
+                && warm.ep.virtual_mesh_config() == wanted_cfg
+            {
+                return Ok(warm.ep);
             }
-            ep.shutdown_port_mapping_sync();
-            ep.quinn_endpoint().close(0u32.into(), b"stale_or_cfg_changed");
+            retire_dial_endpoint(&warm.ep, b"stale_or_cfg_changed");
         }
         self.create_fresh_client_endpoint()
     }
@@ -1487,9 +1708,8 @@ impl ControllerAppState {
     /// before the OS tears down the process.
     async fn shutdown_all_async(&self) {
         self.teardown_active();
-        if let Some((_, warm_ep)) = self.warm_client_ep.lock().take() {
-            warm_ep.shutdown_port_mapping_sync();
-            warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
+        if let Some(warm) = self.warm_client_ep.lock().take() {
+            warm.close_now(b"gui_exit");
         }
         let maybe_agent = self.hosted_agent_handle.lock().take();
         *self.hosted_agent_status.lock() = None;
@@ -1505,9 +1725,8 @@ impl ControllerAppState {
     /// removing `~/.zerotwo/hub.json` from disk so no stale port descriptor remains on exit.
     fn shutdown_all(&self) {
         self.teardown_active();
-        if let Some((_, warm_ep)) = self.warm_client_ep.lock().take() {
-            warm_ep.shutdown_port_mapping_sync();
-            warm_ep.quinn_endpoint().close(0u32.into(), b"gui_exit");
+        if let Some(warm) = self.warm_client_ep.lock().take() {
+            warm.close_now(b"gui_exit");
         }
         if let Some(mut agent_handle) = self.hosted_agent_handle.lock().take() {
             agent_handle.shutdown_sync();
@@ -2089,11 +2308,10 @@ async fn set_virtual_mesh_settings(
     };
 
     if changed {
-        if let Some((_, old_ep)) = state.warm_client_ep.lock().take() {
-            old_ep
-                .quinn_endpoint()
-                .close(0u32.into(), b"mesh_settings_updated");
+        if let Some(old_warm) = state.warm_client_ep.lock().take() {
+            old_warm.close_now(b"mesh_settings_updated");
         }
+        prewarm_signal_tls(Some(&next.effective_broker()));
         state.inner().spawn_client_endpoint_prewarmer();
 
         // Remount local hosted agent asynchronously so clicking Save returns instantaneously (<20ms)
@@ -2133,8 +2351,7 @@ async fn test_virtual_mesh_broker(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| state.mesh_settings.lock().effective_broker());
-    validate_signal_endpoint(&target)
-        .map_err(|e| format!("服务器地址格式无效: {e:#}"))?;
+    validate_signal_endpoint(&target).map_err(|e| format!("服务器地址格式无效: {e:#}"))?;
     let rtt_ms = probe_signal_rtt_ms(&target, Duration::from_secs(5))
         .await
         .map_err(|e| format!("节点测速连接失败: {e:#}"))?;
@@ -2404,7 +2621,9 @@ fn spawn_gui_session_workers(
                 next_expected_id = Some(kf_id.wrapping_add(1));
             } else {
                 reorder_buf.insert(frame.frame_id, frame);
-                if reorder_buf.len() > 8 && oldest_reorder_frame_id(&reorder_buf) != next_expected_id {
+                if reorder_buf.len() > 8
+                    && oldest_reorder_frame_id(&reorder_buf) != next_expected_id
+                {
                     reorder_buf.clear();
                     request_refresh();
                     continue;
@@ -2689,7 +2908,9 @@ fn spawn_gui_session_workers(
 async fn pull_media_frames(
     state: State<'_, Arc<ControllerAppState>>,
 ) -> Result<IpcBinaryResponse, String> {
-    Ok(IpcBinaryResponse::new(MediaFrameInbox::pull(&state.media_inbox).await))
+    Ok(IpcBinaryResponse::new(
+        MediaFrameInbox::pull(&state.media_inbox).await,
+    ))
 }
 
 #[tauri::command]
@@ -2702,7 +2923,19 @@ async fn connect_session(
     state.teardown_active();
     let hub = state.ensure_ipc_hub().await?;
 
-    let apply_custom_broker = |ep: &ZeroTwoEndpoint| {
+    let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
+    let prefs = LiveStreamPrefs {
+        monitor_id: None,
+        fps: params.fps,
+        max_dimension: params.max_dimension,
+        quality: params.quality,
+        codec: preferred_codec,
+        hide_cursor: params.hide_cursor,
+    };
+    *state.live_stream_prefs.lock() = prefs;
+    let initial_stream_cfg = prefs.to_initial_config();
+
+    let apply_ep_dial_prefs = |ep: &ZeroTwoEndpoint| {
         if let Some(custom_broker) = params
             .signal_endpoint
             .as_deref()
@@ -2713,6 +2946,7 @@ async fn connect_session(
             cfg.broker = custom_broker.to_string();
             ep.set_virtual_mesh_config(cfg);
         }
+        ep.set_initial_stream_config(Some(initial_stream_cfg));
     };
     let is_fatal_non_retryable = |msg: &str| {
         msg.contains("authentication rejected")
@@ -2722,22 +2956,15 @@ async fn connect_session(
     };
 
     let ep = state.inner().take_or_create_client_endpoint()?;
-    apply_custom_broker(&ep);
+    apply_ep_dial_prefs(&ep);
     let timeout = params
         .timeout_ms
         .map(|ms| Duration::from_millis(ms.clamp(800, 30_000)))
         .unwrap_or_else(|| Duration::from_secs(16));
     let overall_deadline = tokio::time::Instant::now() + timeout;
-    let allow_wave2_retry = timeout >= Duration::from_secs(10);
-    let wave1_timeout = if allow_wave2_retry {
-        Duration::from_millis(7500)
-    } else {
-        timeout
-    };
-    let session_pairing_token: String;
-    let orig_route_desc: String;
-
-    let session = if params.mode == "direct" {
+    let allow_wave2_retry = timeout >= Duration::from_secs(6);
+    const WAVE2_OVERLAP_DELAY: Duration = Duration::from_millis(3200);
+    let mut ticket = if params.mode == "direct" {
         let raw_addr = params
             .direct_addr
             .as_deref()
@@ -2766,32 +2993,7 @@ async fn connect_session(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        // Present the authenticated desktop IMMEDIATELY without blocking Frame 0 on STUN / NAT
-        // hole-punch timeouts, then hot-upgrade in the background if routed over a high-RTT (>45ms)
-        // external Virtual Overlay (Tailscale DERP / ZeroTier Planet / EasyTier)!
-        let sess = match ep
-            .connect_direct_immediate(addr, tok, fp.clone(), "ApusDesk-GUI", wave1_timeout)
-            .await
-        {
-            Ok(s) => s,
-            Err(e1) => {
-                let msg1 = format!("{e1:#}");
-                let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if !allow_wave2_retry || is_fatal_non_retryable(&msg1) || rem < Duration::from_secs(2) {
-                    return Err(msg1);
-                }
-                ep.shutdown_port_mapping_sync();
-                ep.quinn_endpoint().close(0u32.into(), b"wave1_retry");
-                let ep2 = state.inner().create_fresh_client_endpoint()?;
-                apply_custom_broker(&ep2);
-                ep2.connect_direct_immediate(addr, tok, fp, "ApusDesk-GUI", rem)
-                    .await
-                    .map_err(|e2| format!("{e2:#}"))?
-            }
-        };
-        session_pairing_token = tok.to_string();
-        orig_route_desc = raw_addr.to_string();
-        sess
+        ConnectionTicket::from_direct_addr(addr, zerotwo_net::classify_direct_addr(addr), tok, fp)
     } else {
         let raw_ticket = params
             .ticket
@@ -2799,74 +3001,174 @@ async fn connect_session(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Paste an ad1_... Connection Ticket".to_string())?;
-        let ticket = ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?;
-        session_pairing_token = ticket.pairing_token.clone();
+        ConnectionTicket::decode(raw_ticket).map_err(|e| e.to_string())?
+    };
+    if ticket.cert_fingerprint.is_none() {
+        ticket.cert_fingerprint = params
+            .fingerprint
+            .clone()
+            .filter(|fp| !fp.trim().is_empty());
+    }
+    if ticket.cert_fingerprint.is_some() {
+        let _lock = state.history_lock.lock();
+        let history = load_history_from(&state.history_path);
+        merge_history_candidates(&mut ticket, &history, zerotwo_proto::now_unix_ms());
+    }
+    let session_pairing_token = ticket.pairing_token.clone();
+    let (session, winning_ep) = tokio::time::timeout_at(overall_deadline, async {
         let broker_owned = ep.virtual_mesh_config().broker;
-        let broker_opt =
-            (params.rendezvous && ticket.rendezvous_room.is_some()).then_some(broker_owned.as_str());
-        let sess = match ep
-            .connect_ticket_parallel(&ticket, broker_opt, true, "ApusDesk-GUI", wave1_timeout)
-            .await
-        {
-            Ok(s) => s,
-            Err(e1) => {
-                let msg1 = format!("{e1:#}");
+        let broker_opt = (params.rendezvous && ticket.rendezvous_room.is_some())
+            .then_some(broker_owned.as_str());
+        let wave1_fut =
+            ep.connect_ticket_parallel(&ticket, broker_opt, true, "ApusDesk-GUI", timeout);
+        tokio::pin!(wave1_fut);
+        let (sess, win_ep) = if !allow_wave2_retry {
+            let s = wave1_fut.await.map_err(|e| format!("{e:#}"))?;
+            (s, ep.clone())
+        } else {
+            let mut wave1_err: Option<String> = None;
+            let wave1_won = tokio::select! {
+                res = &mut wave1_fut => match res {
+                    Ok(s) => Some(s),
+                    Err(e1) => {
+                        let msg1 = format!("{e1:#}");
+                        if is_fatal_non_retryable(&msg1) {
+                            return Err(msg1);
+                        }
+                        wave1_err = Some(msg1);
+                        None
+                    }
+                },
+                _ = tokio::time::sleep(WAVE2_OVERLAP_DELAY) => None,
+            };
+            if let Some(s) = wave1_won {
+                (s, ep.clone())
+            } else {
                 let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if !allow_wave2_retry || is_fatal_non_retryable(&msg1) || rem < Duration::from_secs(2) {
-                    return Err(msg1);
+                if rem < Duration::from_secs(1) {
+                    if let Some(msg1) = wave1_err {
+                        return Err(msg1);
+                    }
+                    let s = wave1_fut.await.map_err(|e| format!("{e:#}"))?;
+                    (s, ep.clone())
+                } else {
+                    tracing::info!("Launching overlapped Wave-2 P2P dial on fresh UDP port");
+                    let ep2 = state.inner().create_fresh_client_endpoint()?;
+                    apply_ep_dial_prefs(&ep2);
+                    let broker2 = ep2.virtual_mesh_config().broker;
+                    let broker_opt2 = (params.rendezvous && ticket.rendezvous_room.is_some())
+                        .then_some(broker2.as_str());
+                    let wave2_fut = ep2.connect_ticket_parallel(
+                        &ticket,
+                        broker_opt2,
+                        true,
+                        "ApusDesk-GUI",
+                        rem,
+                    );
+                    if let Some(_msg1) = wave1_err {
+                        retire_dial_endpoint(&ep, b"wave1_retry");
+                        let s = wave2_fut.await.map_err(|e2| format!("{e2:#}"))?;
+                        (s, ep2.clone())
+                    } else {
+                        tokio::pin!(wave2_fut);
+                        let mut err1: Option<String> = None;
+                        let mut err2: Option<String> = None;
+                        loop {
+                            tokio::select! {
+                                res1 = &mut wave1_fut, if err1.is_none() => match res1 {
+                                    Ok(s) => {
+                                        retire_dial_endpoint(&ep2, b"wave1_won");
+                                        break (s, ep.clone());
+                                    }
+                                    Err(e) => {
+                                        let m = format!("{e:#}");
+                                        if is_fatal_non_retryable(&m) {
+                                            retire_dial_endpoint(&ep2, b"fatal");
+                                            return Err(m);
+                                        }
+                                        err1 = Some(m);
+                                    }
+                                },
+                                res2 = &mut wave2_fut, if err2.is_none() => match res2 {
+                                    Ok(s) => {
+                                        retire_dial_endpoint(&ep, b"wave2_won");
+                                        break (s, ep2.clone());
+                                    }
+                                    Err(e) => {
+                                        let m = format!("{e:#}");
+                                        if is_fatal_non_retryable(&m) {
+                                            retire_dial_endpoint(&ep, b"fatal");
+                                            return Err(m);
+                                        }
+                                        err2 = Some(m);
+                                    }
+                                },
+                            }
+                            if err1.is_some() && err2.is_some() {
+                                return Err(err2
+                                    .or(err1)
+                                    .unwrap_or_else(|| "ticket dial failed".into()));
+                            }
+                        }
+                    }
                 }
-                tracing::info!("Wave-1 P2P dial timed out ({msg1}); retrying immediately on fresh UDP port");
-                ep.shutdown_port_mapping_sync();
-                ep.quinn_endpoint().close(0u32.into(), b"wave1_retry");
-                let ep2 = state.inner().create_fresh_client_endpoint()?;
-                apply_custom_broker(&ep2);
-                let broker2 = ep2.virtual_mesh_config().broker;
-                let broker_opt2 =
-                    (params.rendezvous && ticket.rendezvous_room.is_some()).then_some(broker2.as_str());
-                ep2.connect_ticket_parallel(&ticket, broker_opt2, true, "ApusDesk-GUI", rem)
-                    .await
-                    .map_err(|e2| format!("{e2:#}"))?
             }
         };
-        orig_route_desc = sess.remote_addr().to_string();
-        sess
-    };
-
-    let preferred_codec = params.codec.unwrap_or(LiveMediaCodec::H264AnnexB);
-    let prefs = LiveStreamPrefs {
-        monitor_id: None,
-        fps: params.fps,
-        max_dimension: params.max_dimension,
-        quality: params.quality,
-        codec: preferred_codec,
-        hide_cursor: params.hide_cursor,
-    };
-    *state.live_stream_prefs.lock() = prefs;
+        Ok::<_, String>((sess, win_ep))
+    })
+    .await
+    .map_err(|_| "QUIC handshake timed out".to_string())??;
+    let orig_route_desc = session.remote_addr().to_string();
 
     // Share this live QUIC session with local AI MCP tools via LocalIpcHub!
     hub.set_session(Some(session.clone()));
 
+    let mut cached_direct_candidates: Vec<CandidateAddr> = Vec::new();
+    let winning = session.winning_candidate();
+    if !is_legacy_builtin_relay_ipv4(winning.addr.ip()) && is_immediate_unpunched_candidate(winning)
+    {
+        cached_direct_candidates.push(winning.clone());
+    }
+    if let Some(sys) = session.initial_system_info() {
+        for v in &sys.virtual_ips {
+            if !is_legacy_builtin_relay_ipv4(v.addr.ip())
+                && matches!(v.kind, zerotwo_proto::CandidateKind::VirtualOverlay { .. })
+                && !cached_direct_candidates.iter().any(|e| e.addr == v.addr)
+            {
+                cached_direct_candidates.push(v.clone());
+            }
+        }
+    }
+    cached_direct_candidates.truncate(6);
+
     let epoch = state.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let info = ConnectedSessionInfo {
         device_name: session.device_name().to_string(),
+        used_zero_rtt: session.used_zero_rtt(),
         remote_addr: session.remote_addr().to_string(),
         path_label: session.winning_candidate().kind.display_label(),
         cert_fingerprint: session.peer_cert_fingerprint().to_string(),
         rtt_ms: session.rtt().as_millis() as u64,
         ipc_hub_path: hub.descriptor_path().display().to_string(),
         system: session.initial_system_info().cloned(),
+        cached_direct_candidates,
     };
 
-    // Spawn receive workers BEFORE sending `ConfigureLiveStream` so `uni_media_task` is already
-    // accepting Frame 0 the instant the remote agent begins streaming!
+    // Spawn receive workers immediately so `uni_media_task` accepts Frame 0 as soon as the host
+    // starts streaming (which for v0.8.3+ hosts ALREADY started during `Authenticate`!).
     let workers =
         spawn_gui_session_workers(state.inner(), &app, &hub, session.clone(), epoch, true);
     *state.active.lock() = Some(workers);
 
-    // Pass true user stream preferences (`zerotwo-agent`'s per-frame `compute_adaptive_media_policy`
-    // dynamically adapts resolution/FPS/quality to live RTT, delivering smooth control on high-RTT
-    // external overlays like Tailscale DERP and automatic 4K/60fps/Q96 clarity on low-RTT P2P).
-    let _ = session.rpc(prefs.configure()).await;
+    // If connected to an older agent that did not honor `Authenticate.initial_stream`, send
+    // `ConfigureLiveStream` asynchronously without blocking `connect_session` return to the UI.
+    if !session.initial_stream_started() {
+        let cfg_sess = session.clone();
+        let cfg_req = prefs.configure();
+        tokio::spawn(async move {
+            let _ = cfg_sess.rpc(cfg_req).await;
+        });
+    }
 
     // Spawn cancellation-safe continuous background Direct UDP P2P roaming loop (`conn_id`-fenced):
     // - Attempts immediate upgrade at `t = 0`, then `3s` (catching freshly-completed UPnP/NAT-PMP
@@ -2876,12 +3178,15 @@ async fn connect_session(
     let should_bg_upgrade = session.is_external_virtual_overlay();
 
     if should_bg_upgrade {
+        // Upgrade probes are speculative. Start media only after selecting the
+        // upgraded path, using the latest monitor and quality settings.
+        winning_ep.set_initial_stream_config(None);
         let up_state = state.inner().clone();
         let up_app = app.clone();
         let up_hub = hub.clone();
         let relay_sess = session;
         let relay_conn_id = relay_sess.connection().stable_id();
-        let up_ep = ep;
+        let up_ep = winning_ep;
         let tok_owned = session_pairing_token;
         let orig_vip = orig_route_desc;
         let upgrade_handle = tokio::spawn(async move {
@@ -3208,9 +3513,7 @@ async fn send_mouse_wheel(
 ) -> Result<(), String> {
     let session = state.current_session()?;
     let can_fast_scroll = state.peer_supports_fast_scroll.load(Ordering::Acquire);
-    if can_fast_scroll
-        && let (Ok(dx), Ok(dy)) = (i16::try_from(delta_x), i16::try_from(delta_y))
-    {
+    if can_fast_scroll && let (Ok(dx), Ok(dy)) = (i16::try_from(delta_x), i16::try_from(delta_y)) {
         let seq = state.scroll_seq.fetch_add(1, Ordering::Relaxed);
         if session
             .send_fast_scroll(FastScrollDatagram {
@@ -3716,7 +4019,11 @@ fn restore_launcher_window(window: &tauri::WebviewWindow) {
     }
 }
 
-fn apply_saved_startup_window_size(window: &tauri::WebviewWindow, state: &ControllerAppState, start_minimized: bool) {
+fn apply_saved_startup_window_size(
+    window: &tauri::WebviewWindow,
+    state: &ControllerAppState,
+    start_minimized: bool,
+) {
     if let Some((saved_w, saved_h)) = *state.saved_window_size.lock() {
         let (avail_w, avail_h) = window
             .current_monitor()
@@ -3775,6 +4082,34 @@ fn initiate_graceful_app_exit(app: AppHandle, state: Arc<ControllerAppState>) {
 }
 
 #[tauri::command]
+async fn prewarm_ticket_signaling(
+    state: State<'_, Arc<ControllerAppState>>,
+    ticket: String,
+) -> Result<(), String> {
+    state.note_user_activity();
+    state.inner().spawn_client_endpoint_prewarmer();
+    let trimmed = ticket.trim();
+    let Ok(parsed) = ConnectionTicket::decode(trimmed) else {
+        return Ok(());
+    };
+    let Some(room) = parsed.rendezvous_room.as_deref() else {
+        return Ok(());
+    };
+    if parsed.x25519_pubkey.is_none() {
+        return Ok(());
+    }
+    let local_mesh = state.current_virtual_mesh_config();
+    let Some(broker) = resolve_effective_ticket_broker(&parsed, Some(&local_mesh.broker)) else {
+        return Ok(());
+    };
+    let ns_id = resolve_effective_ticket_namespace(&parsed, &local_mesh);
+    if let Ok(identity) = state.get_or_init_client_identity() {
+        prewarm_signaling_room(&broker, &identity, room, ns_id.as_deref());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn quit_application(app: AppHandle, state: State<'_, Arc<ControllerAppState>>) {
     initiate_graceful_app_exit(app, state.inner().clone());
 }
@@ -3821,8 +4156,7 @@ fn restore_main_window(app: &AppHandle) {
 
 fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "打开 ApusDesk 主界面", true, None::<&str>)?;
-    let update_item =
-        MenuItem::with_id(app, "check_update", "检查版本热更新", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "check_update", "检查版本热更新", true, None::<&str>)?;
     let min_item = MenuItem::with_id(app, "minimize", "最小化到任务栏", true, None::<&str>)?;
     let hide_item = MenuItem::with_id(app, "hide_tray", "隐藏到系统托盘", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -3830,7 +4164,14 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &update_item, &min_item, &hide_item, &sep, &quit_item],
+        &[
+            &show_item,
+            &update_item,
+            &min_item,
+            &hide_item,
+            &sep,
+            &quit_item,
+        ],
     )?;
 
     let mut builder = TrayIconBuilder::new()
@@ -3855,7 +4196,10 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                let st = app_handle.state::<Arc<ControllerAppState>>().inner().clone();
+                let st = app_handle
+                    .state::<Arc<ControllerAppState>>()
+                    .inner()
+                    .clone();
                 initiate_graceful_app_exit(app_handle.clone(), st);
             }
             _ => {}
@@ -3908,10 +4252,11 @@ fn main() {
     init_platform_dpi_awareness();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(pid) = raw_args
-        .iter()
-        .find_map(|a| a.strip_prefix(WAIT_FOR_APUSDESK_PREFIX)?.parse::<u32>().ok())
-        && wait_for_previous_instance(pid).is_err()
+    if let Some(pid) = raw_args.iter().find_map(|a| {
+        a.strip_prefix(WAIT_FOR_APUSDESK_PREFIX)?
+            .parse::<u32>()
+            .ok()
+    }) && wait_for_previous_instance(pid).is_err()
     {
         return;
     }
@@ -3973,7 +4318,13 @@ fn main() {
 
     let shared_state = Arc::new(ControllerAppState::new());
     let mut context = tauri::generate_context!();
-    if let Some(main) = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main") {
+    if let Some(main) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|w| w.label == "main")
+    {
         main.theme = *shared_state.theme.lock();
         main.background_color = main.theme.map(theme_background);
     }
@@ -4041,6 +4392,7 @@ fn main() {
             get_close_to_taskbar,
             set_close_to_taskbar,
             quit_application,
+            prewarm_ticket_signaling,
             set_remote_session_menu_mode,
         ])
         .on_webview_event(|webview, event| {
@@ -4052,6 +4404,19 @@ fn main() {
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 file_drop::on_drop(window.app_handle(), paths);
             }
+            tauri::WindowEvent::Focused(true) => {
+                if window.label() == "main" {
+                    let st = window.state::<Arc<ControllerAppState>>().inner().clone();
+                    st.note_user_activity();
+                    let broker = st.current_virtual_mesh_config().broker;
+                    tauri::async_runtime::spawn(async move {
+                        prewarm_signal_tls(Some(&broker));
+                    });
+                    if st.active.lock().is_none() {
+                        st.spawn_client_endpoint_prewarmer();
+                    }
+                }
+            }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 if let Some(win) = window.get_webview_window("main") {
                     let _ = win.set_background_color(Some(theme_background(*theme)));
@@ -4061,8 +4426,7 @@ fn main() {
                 if window.label() != "main" || phys_size.width == 0 || phys_size.height == 0 {
                     return;
                 }
-                if window.is_minimized().unwrap_or(false)
-                    || window.is_fullscreen().unwrap_or(false)
+                if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false)
                 {
                     return;
                 }
@@ -4110,6 +4474,7 @@ fn main() {
             *st.app_handle.lock() = Some(app.handle().clone());
             st.spawn_client_endpoint_prewarmer();
             tauri::async_runtime::spawn(async move {
+                prewarm_signal_tls(Some(&st.current_virtual_mesh_config().broker));
                 let _ = st.ensure_ipc_hub().await;
                 let _ = st.ensure_hosted_agent().await;
             });
@@ -4133,7 +4498,10 @@ fn main() {
 
     app.run(|app_handle, event| match event {
         tauri::RunEvent::ExitRequested { api, .. } => {
-            let st = app_handle.state::<Arc<ControllerAppState>>().inner().clone();
+            let st = app_handle
+                .state::<Arc<ControllerAppState>>()
+                .inner()
+                .clone();
             if !st.shutting_down.load(Ordering::Acquire) {
                 api.prevent_exit();
                 initiate_graceful_app_exit(app_handle.clone(), st);
@@ -4221,8 +4589,8 @@ async fn run_integrated_mcp_server(args: &[String]) -> anyhow::Result<()> {
         let ticket = ConnectionTicket::decode(&raw)?;
         let ep = ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate()?)?;
         ep.set_virtual_mesh_config(mesh_cfg);
-        let broker_opt =
-            (!no_rendezvous && ticket.rendezvous_room.is_some()).then_some(signal_endpoint.as_str());
+        let broker_opt = (!no_rendezvous && ticket.rendezvous_room.is_some())
+            .then_some(signal_endpoint.as_str());
         let initial_sess = ep
             .connect_ticket_parallel(
                 &ticket,
@@ -4389,12 +4757,14 @@ mod tests {
         };
         let info_win = ConnectedSessionInfo {
             device_name: "CMCC-CLOUD-WIN".into(),
+            used_zero_rtt: false,
             remote_addr: "100.88.88.12:19020".into(),
             path_label: "Virtual Overlay (Tailscale)".into(),
             cert_fingerprint: "aa11bb22".into(),
             rtt_ms: 42,
             ipc_hub_path: "/tmp/hub.json".into(),
             system: None,
+            cached_direct_candidates: Vec::new(),
         };
 
         upsert_history_list(&mut list, &params_win, &info_win, 1_000);
@@ -4424,12 +4794,14 @@ mod tests {
         };
         let info_mac = ConnectedSessionInfo {
             device_name: "Mac-Studio".into(),
+            used_zero_rtt: false,
             remote_addr: "10.0.0.88:19020".into(),
             path_label: "LAN Direct".into(),
             cert_fingerprint: "cc33dd44".into(),
             rtt_ms: 2,
             ipc_hub_path: "/tmp/hub.json".into(),
             system: None,
+            cached_direct_candidates: Vec::new(),
         };
         upsert_history_list(&mut list, &params_mac, &info_mac, 2_000);
         assert_eq!(list.len(), 2);
@@ -4438,12 +4810,67 @@ mod tests {
         // Unpinned entry with `remember_secret = false` must NOT persist token
         assert!(list[1].token.is_none());
 
-        // Reconnect to CMCC-CLOUD-WIN: must deduplicate in-place AND preserve alias + pinned!
-        upsert_history_list(&mut list, &params_win, &info_win, 3_000);
+        // Reconnect to CMCC-CLOUD-WIN with mixed cached candidates: must deduplicate in-place,
+        // preserve alias + pinned, retain safe immediate candidates (VirtualOverlay/UPnP/LAN/IPv6),
+        // and STRICTLY strip raw unmapped `StunReflexive` candidates to prevent conntrack poisoning!
+        let mut info_win_cached = info_win;
+        info_win_cached.cached_direct_candidates = vec![
+            CandidateAddr {
+                addr: "100.88.88.12:19020".parse().unwrap(),
+                kind: zerotwo_proto::CandidateKind::VirtualOverlay {
+                    provider: zerotwo_proto::OverlayProvider::Tailscale,
+                },
+                interface_name: Some("utun4".into()),
+            },
+            CandidateAddr {
+                addr: "203.0.113.55:41234".parse().unwrap(),
+                kind: zerotwo_proto::CandidateKind::StunReflexive {
+                    symmetric_nat_hint: false,
+                },
+                interface_name: None,
+            },
+            CandidateAddr {
+                addr: "203.0.113.55:19020".parse().unwrap(),
+                kind: zerotwo_proto::CandidateKind::StunReflexive {
+                    symmetric_nat_hint: false,
+                },
+                interface_name: Some("upnp-igd2".into()),
+            },
+        ];
+        upsert_history_list(&mut list, &params_win, &info_win_cached, 3_000);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].alias.as_deref(), Some("移动云电脑"));
         assert!(list[0].pinned);
         assert_eq!(list[0].last_connected_ms, 3_000);
+        assert_eq!(list[0].cached_direct_candidates.len(), 2);
+        assert!(
+            list[0]
+                .cached_direct_candidates
+                .iter()
+                .all(is_immediate_unpunched_candidate),
+            "raw unmapped StunReflexive must never be persisted in cached_direct_candidates"
+        );
+        let mut ticket = ConnectionTicket::from_direct_addr(
+            "203.0.113.55:19020".parse().unwrap(),
+            zerotwo_proto::CandidateKind::StunReflexive {
+                symmetric_nat_hint: false,
+            },
+            "test",
+            None,
+        );
+        merge_history_candidates(&mut ticket, &list, 4_000);
+        assert_eq!(ticket.candidates.len(), 1, "unverified peer");
+        ticket.cert_fingerprint = Some("different".into());
+        merge_history_candidates(&mut ticket, &list, 4_000);
+        assert_eq!(ticket.candidates.len(), 1, "different peer");
+        ticket.cert_fingerprint = Some("AA11BB22".into());
+        merge_history_candidates(&mut ticket, &list, 4_000);
+        assert_eq!(ticket.candidates.len(), 2);
+        assert_eq!(
+            ticket.candidates[0].addr,
+            "100.88.88.12:19020".parse().unwrap()
+        );
+        assert!(!is_immediate_unpunched_candidate(&ticket.candidates[1]));
 
         save_history_to(&hist_path, &list).expect("persist history JSON");
         let reloaded = load_history_from(&hist_path);
@@ -4785,7 +5212,10 @@ mod tests {
             UniMediaFrame::cursor_only(1, RemoteCursorShape::ResizeEW),
             14,
         );
-        assert!(wake1, "static-screen cursor change must wake WebView immediately");
+        assert!(
+            wake1,
+            "static-screen cursor change must wake WebView immediately"
+        );
         assert!(!pli1);
 
         // Out-of-order stale cursor seq (`seq == 1`) or identical cursor shape must NOT re-dirty
@@ -4974,7 +5404,10 @@ mod tests {
             mapped_no_pub.headline.as_deref(),
             Some("当前已是最新版本 v0.8.1")
         );
-        assert_eq!(mapped_no_pub.message, "暂无可用更新，当前已是最新版本 v0.8.1");
+        assert_eq!(
+            mapped_no_pub.message,
+            "暂无可用更新，当前已是最新版本 v0.8.1"
+        );
         assert!(!mapped_no_pub.is_security_alert);
         assert!(mapped_no_pub.clear_pending);
 

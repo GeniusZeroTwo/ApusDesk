@@ -2232,10 +2232,11 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
     });
 
     // Verify Frame 0 keyframe arrives intact and downscaled (`<= 1440px`) on the 140ms virtual path!
-    let mut recv_uni = tokio::time::timeout(Duration::from_secs(5), overlay_sess.accept_uni_stream())
-        .await
-        .expect("uni-stream arrived within timeout")
-        .expect("accept_uni_stream ok");
+    let mut recv_uni =
+        tokio::time::timeout(Duration::from_secs(5), overlay_sess.accept_uni_stream())
+            .await
+            .expect("uni-stream arrived within timeout")
+            .expect("accept_uni_stream ok");
     let raw_frame = recv_uni
         .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
         .await
@@ -2262,7 +2263,13 @@ async fn blocked_udp_firewall_overlay_fallback_and_high_rtt_adaptive_downscale_s
         })
         .await
         .expect("overlay session remains healthy after failed background P2P upgrade");
-    assert!(matches!(ping_after, RpcResponse::Pong { client_time_ms: 12345, .. }));
+    assert!(matches!(
+        ping_after,
+        RpcResponse::Pong {
+            client_time_ms: 12345,
+            ..
+        }
+    ));
 
     overlay_sess.close("done");
     c2s.abort();
@@ -2293,12 +2300,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         agent_ep.bound_port().unwrap(),
     );
     agent_cfg.hostname = "controlled-win-host".into();
-    let agent_core = AgentCore::new(
-        agent_cfg,
-        capture_svc,
-        mock_ctrl.clone(),
-        KillSwitch::new(),
-    );
+    let agent_core = AgentCore::new(agent_cfg, capture_svc, mock_ctrl.clone(), KillSwitch::new());
 
     let srv_core = agent_core.clone();
     let srv_ep = agent_ep.clone();
@@ -2309,10 +2311,9 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
     // 2. Connect two pure direct QUIC controllers simultaneously:
     let ctrl_direct_ep =
         ZeroTwoEndpoint::bind_client_only(0, NodeIdentity::generate().unwrap()).unwrap();
-    let direct_addr: std::net::SocketAddr =
-        format!("127.0.0.1:{}", agent_ep.bound_port().unwrap())
-            .parse()
-            .unwrap();
+    let direct_addr: std::net::SocketAddr = format!("127.0.0.1:{}", agent_ep.bound_port().unwrap())
+        .parse()
+        .unwrap();
     let direct_sess = ctrl_direct_ep
         .connect_direct_immediate(
             direct_addr,
@@ -2357,7 +2358,10 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
 
     let next_ztm2 = |sess: zerotwo_net::ZeroTwoClientSession| async move {
         let mut recv = sess.accept_uni_stream().await.unwrap();
-        let raw = recv.read_to_end(zerotwo_proto::MAX_FRAME_SIZE).await.unwrap();
+        let raw = recv
+            .read_to_end(zerotwo_proto::MAX_FRAME_SIZE)
+            .await
+            .unwrap();
         UniMediaFrame::decode(&raw).unwrap()
     };
 
@@ -2402,10 +2406,7 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
         t_cur.elapsed()
     );
     assert_eq!(cur_ew.cursor_shape, Some(RemoteCursorShape::ResizeEW));
-    assert_eq!(
-        cur_ew.cursor_shape.unwrap().as_css_cursor(),
-        "ew-resize"
-    );
+    assert_eq!(cur_ew.cursor_shape.unwrap().as_css_cursor(), "ew-resize");
 
     // Corner resize `ResizeEW -> ResizeNWSE` on static screen (pure 60Hz cursor poller without pointer packet)
     mock_ctrl.set_cursor_shape(RemoteCursorShape::ResizeNWSE);
@@ -2487,9 +2488,12 @@ async fn static_screen_realtime_cursor_sync_and_host_shutdown_quic_application_c
     .await
     .expect("hidden pointer must still accept input and update the other viewer");
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), next_position(second_sess.clone()))
-            .await
-            .is_err()
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            next_position(second_sess.clone())
+        )
+        .await
+        .is_err()
     );
     second_sess.rpc(configure(false)).await.unwrap();
     let pos = tokio::time::timeout(Duration::from_secs(2), next_position(second_sess.clone()))
@@ -2633,8 +2637,11 @@ async fn persistent_gop_uni_stream_pli_hol_reset_and_fast_scroll_datagram_e2e() 
         .expect("direct QUIC connection established");
 
     // 1. Negotiate persistent per-GOP unidirectional streaming (`supports_gop_stream: true`)
-    let (tx_events, mut rx_events) =
-        tokio::sync::mpsc::unbounded_channel::<(quinn::StreamId, UniMediaStreamKind, UniMediaFrame)>();
+    let (tx_events, mut rx_events) = tokio::sync::mpsc::unbounded_channel::<(
+        quinn::StreamId,
+        UniMediaStreamKind,
+        UniMediaFrame,
+    )>();
     let (tx_stream_done, mut rx_stream_done) =
         tokio::sync::mpsc::unbounded_channel::<(quinn::StreamId, UniMediaStreamKind)>();
 
@@ -2882,5 +2889,148 @@ async fn persistent_gop_uni_stream_pli_hol_reset_and_fast_scroll_datagram_e2e() 
     .expect("cleanly switched to legacy v0.7.9 ZTM2 single-frame streams");
 
     reader_pool.abort();
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn pipelined_authenticate_initial_stream_and_0rtt_reconnect_deliver_frame0_without_extra_rpc()
+{
+    use zerotwo_proto::{InitialLiveStreamConfig, drain_uni_media_stream};
+
+    let server_ep = ZeroTwoEndpoint::bind_addr(
+        "127.0.0.1:0".parse().unwrap(),
+        NodeIdentity::generate().unwrap(),
+    )
+    .expect("bind agent");
+    let server_addr = server_ep.local_addr().unwrap();
+    let cfg = AgentConfig::new(
+        "pipe-tok-01",
+        PermissionLevel::FullAccess,
+        server_addr.port(),
+    );
+    let agent = AgentCore::new(
+        cfg,
+        CaptureService::new(
+            Arc::new(SyntheticScreenCapturer::default()),
+            Arc::new(DpiMapper::new()),
+        ),
+        Arc::new(MockControlBackend::new()),
+        KillSwitch::new(),
+    );
+
+    let srv_ep = server_ep.clone();
+    let srv_task = tokio::spawn(async move {
+        agent.serve_endpoint(srv_ep).await;
+    });
+
+    let ticket = server_ep.build_ticket(
+        "fast-ttff-host",
+        "pipe-tok-01",
+        vec![CandidateAddr {
+            addr: server_addr,
+            kind: CandidateKind::Lan,
+            interface_name: Some("lo0".into()),
+        }],
+    );
+
+    let initial_stream = InitialLiveStreamConfig {
+        monitor_id: Some(1),
+        fps: 30,
+        max_dimension: 960,
+        quality: 75,
+        codec: LiveMediaCodec::Jpeg,
+        prefer_uni_stream: true,
+        hide_cursor: true,
+        supports_gop_stream: true,
+    };
+
+    let client_id = NodeIdentity::generate().unwrap();
+
+    // 1. Cold 1-RTT connection with `Authenticate.initial_stream`: Frame 0 must arrive on a
+    //    unidirectional QUIC stream WITHOUT ever calling `ConfigureLiveStream` RPC!
+    let ep1 = ZeroTwoEndpoint::bind_client_only(0, client_id.clone()).unwrap();
+    ep1.set_initial_stream_config(Some(initial_stream));
+    let s1 = ep1
+        .connect_ticket(&ticket, "FastTTFF-1", Duration::from_secs(3))
+        .await
+        .expect("initial pipelined connect");
+    assert!(
+        s1.initial_stream_started(),
+        "agent must report live_stream_started=true when Authenticate includes initial_stream"
+    );
+    let mut uni1 = tokio::time::timeout(Duration::from_secs(3), s1.accept_uni_stream())
+        .await
+        .expect("Frame 0 stream must arrive without extra ConfigureLiveStream RPC")
+        .expect("accept uni stream");
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
+    let drain1 = tokio::spawn(async move {
+        let _ = drain_uni_media_stream(&mut uni1, |kind, frame| {
+            let tx = tx1.clone();
+            async move {
+                let _ = tx.send((kind, frame)).await;
+                false
+            }
+        })
+        .await;
+    });
+    let (_, frame0_first) = tokio::time::timeout(Duration::from_secs(3), rx1.recv())
+        .await
+        .expect("Frame 0 decoded")
+        .expect("channel open");
+    assert!(frame0_first.keyframe);
+    drain1.abort();
+    // Allow TLS 1.3 NewSessionTickets to arrive before reconnecting
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    s1.close("reconnect_test");
+
+    // 2. Reconnect with a fresh endpoint reusing `client_id`: must use 0-RTT PSK resumption,
+    //    complete `Authenticate + initial_stream` in 1 total RTT, and stream Frame 0 immediately!
+    let ep2 = ZeroTwoEndpoint::bind_client_only(0, client_id).unwrap();
+    ep2.set_initial_stream_config(Some(initial_stream));
+    let s2 = ep2
+        .connect_ticket(&ticket, "FastTTFF-2", Duration::from_secs(3))
+        .await
+        .expect("0-RTT pipelined reconnect");
+    assert!(
+        s2.used_zero_rtt(),
+        "second connect must resume via QUIC 0-RTT"
+    );
+    assert!(s2.initial_stream_started());
+    let mut uni2 = tokio::time::timeout(Duration::from_secs(3), s2.accept_uni_stream())
+        .await
+        .expect("0-RTT Frame 0 stream")
+        .expect("accept uni stream 2");
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+    let drain2 = tokio::spawn(async move {
+        let _ = drain_uni_media_stream(&mut uni2, |kind, frame| {
+            let tx = tx2.clone();
+            async move {
+                let _ = tx.send((kind, frame)).await;
+                false
+            }
+        })
+        .await;
+    });
+    let (_, frame0_second) = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+        .await
+        .expect("0-RTT Frame 0 decoded")
+        .expect("channel open 2");
+    assert!(frame0_second.keyframe);
+    // Regular post-handshake RPC works cleanly after 0-RTT confirmation
+    let pong = s2
+        .rpc(RpcRequest::Ping { client_time_ms: 99 })
+        .await
+        .expect("Ping after 0-RTT");
+    assert!(matches!(
+        pong,
+        RpcResponse::Pong {
+            client_time_ms: 99,
+            ..
+        }
+    ));
+
+    drain2.abort();
+    s2.close("done");
+    server_ep.quinn_endpoint().close(0u32.into(), b"done");
     srv_task.abort();
 }

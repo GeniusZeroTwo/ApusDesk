@@ -26,8 +26,8 @@ use zerotwo_control::{
     run_native_overlay_helper_from_stdin, spawn_physical_kill_switch_monitor,
 };
 use zerotwo_net::{
-    LanAdvertiseConfig, LanDiscoveryResponder, NodeIdentity, VirtualMeshConfig, ZeroTwoEndpoint,
-    connect_signaling, public_signal_address,
+    DEFAULT_PUBLIC_STUN_SERVERS, LanAdvertiseConfig, LanDiscoveryResponder, NodeIdentity,
+    VirtualMeshConfig, ZeroTwoEndpoint, connect_signaling, public_signal_address,
 };
 use zerotwo_proto::{
     AgentEventKind, CandidateKind, DEFAULT_AGENT_PORT, DEFAULT_LAN_DISCOVERY_PORT, PermissionLevel,
@@ -379,9 +379,74 @@ async fn async_main() -> Result<()> {
         eprintln!("==================================================================");
     }
 
+    let daemon_hostname_ka = hostname.clone();
+    let daemon_token_ka = pairing_token.clone();
     let mut agent_cfg = AgentConfig::new(pairing_token, args.permission.into(), bound_port);
     agent_cfg.hostname = hostname.clone();
     agent_cfg.allow_ipv6 = endpoint.punch_socket().is_dual_stack_ipv6();
+
+    let stun_keepalive_task = if !args.no_stun {
+        let ka_ep = endpoint.clone();
+        let ka_id_fp = identity.fingerprint_hex.clone();
+        let ka_room = identity.rendezvous_room.clone();
+        let ka_no_rv = args.no_rendezvous;
+        let mut last_primary_stun = stun_report.primary_addr;
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(25));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let fresh_stun = ka_ep
+                    .punch_socket()
+                    .probe_stun_servers(
+                        DEFAULT_PUBLIC_STUN_SERVERS,
+                        std::time::Duration::from_millis(650),
+                    )
+                    .await;
+                if is_standard_daemon_run
+                    && fresh_stun.primary_addr.is_some()
+                    && fresh_stun.primary_addr != last_primary_stun
+                    && let Ok((fresh_cands, synced_stun)) =
+                        ka_ep.gather_candidates(true, None).await
+                {
+                    last_primary_stun = synced_stun.primary_addr;
+                    let mut rebuilt = ka_ep.build_synced_ticket(
+                        &daemon_hostname_ka,
+                        &daemon_token_ka,
+                        fresh_cands.clone(),
+                    );
+                    if ka_no_rv {
+                        rebuilt.rendezvous_broker = None;
+                        rebuilt.rendezvous_ns = None;
+                        rebuilt.rendezvous_room = None;
+                        rebuilt.x25519_pubkey = None;
+                    }
+                    if let Ok(enc) = rebuilt.encode() {
+                        let cur_perms = check_platform_permissions();
+                        let updated_desc = LocalAgentDescriptor {
+                            pid: std::process::id(),
+                            hostname: daemon_hostname_ka.clone(),
+                            bound_port,
+                            pairing_token: daemon_token_ka.clone(),
+                            cert_fingerprint: ka_id_fp.clone(),
+                            rendezvous_enabled: rendezvous_active,
+                            rendezvous_room: ka_room.clone(),
+                            symmetric_nat_hint: synced_stun.symmetric_nat_hint,
+                            screen_recording_granted: cur_perms.screen_recording_granted,
+                            accessibility_granted: cur_perms.accessibility_granted,
+                            candidates: fresh_cands,
+                            ticket: enc,
+                            updated_at_ms: now_unix_ms(),
+                        };
+                        save_local_agent_artifacts(&updated_desc, true);
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     let lan_responder = if !args.no_lan_discovery {
         match LanDiscoveryResponder::spawn(LanAdvertiseConfig {
@@ -440,6 +505,9 @@ async fn async_main() -> Result<()> {
         }
     }
     hotkey_task.abort();
+    if let Some(ka) = stun_keepalive_task {
+        ka.abort();
+    }
     if let Some(responder) = responder_task {
         responder.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_millis(200), responder).await;

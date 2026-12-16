@@ -63,7 +63,11 @@ pub fn endpoint_tag_from_fingerprint(fingerprint_hex: &str) -> Option<[u8; 8]> {
 }
 
 /// Encode a 20-byte `ZTP1` or `ZTPA` hole-punching packet.
-pub fn encode_ztp_packet(magic: &[u8; 4], sender_tag: [u8; 8], nonce: [u8; 8]) -> [u8; ZTP_PACKET_LEN] {
+pub fn encode_ztp_packet(
+    magic: &[u8; 4],
+    sender_tag: [u8; 8],
+    nonce: [u8; 8],
+) -> [u8; ZTP_PACKET_LEN] {
     let mut pkt = [0u8; ZTP_PACKET_LEN];
     pkt[0..4].copy_from_slice(magic);
     pkt[4..12].copy_from_slice(&sender_tag);
@@ -110,6 +114,47 @@ fn infer_ipv4_stride_for_ip(candidates: &[CandidateAddr], target_v4: Ipv4Addr) -
     None
 }
 
+/// Build a lightweight Cone-NAT Phase-0 punch target list: exact candidate ports plus a tiny
+/// `[port - 2 ..= port + 4]` neighborhood for `StunReflexive` IPv4 candidates (typically <10
+/// packets total), avoiding home-router UDP flood / conntrack drops during the critical first
+/// 140ms alongside QUIC Initial.
+pub fn expand_light_punch_targets(candidates: &[CandidateAddr]) -> Vec<SocketAddr> {
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(candidates.len() + 8);
+    for cand in candidates {
+        let addr = normalize_socket_addr(cand.addr);
+        if is_legacy_builtin_relay_ipv4(addr.ip()) {
+            continue;
+        }
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    }
+    for cand in candidates {
+        if !matches!(cand.kind, CandidateKind::StunReflexive { .. }) {
+            continue;
+        }
+        let addr = normalize_socket_addr(cand.addr);
+        let IpAddr::V4(v4) = addr.ip() else {
+            continue;
+        };
+        let base_port = addr.port();
+        if base_port == 0 {
+            continue;
+        }
+        for delta in [1i32, 2, 3, 4, -1, -2] {
+            if let Ok(p) = u16::try_from(i32::from(base_port) + delta)
+                && p >= 1024
+            {
+                let sa = SocketAddr::new(IpAddr::V4(v4), p);
+                if !targets.contains(&sa) {
+                    targets.push(sa);
+                }
+            }
+        }
+    }
+    targets
+}
+
 /// Expand direct candidate addresses with:
 /// 1. Exact non-virtual candidate ports (preserving priority order)
 /// 2. Multi-STUN stride-predicted ports (`port + k * port_delta` for `k = 1..=12`)
@@ -131,20 +176,21 @@ pub fn expand_punch_targets_with_port_prediction(candidates: &[CandidateAddr]) -
     }
 
     let mut added_extra = 0usize;
-    let push_port = |v4: Ipv4Addr, port: u16, list: &mut Vec<SocketAddr>, extra: &mut usize| -> bool {
-        if *extra >= MAX_EXTRA_PORTS {
-            return false;
-        }
-        if port == 0 {
-            return true;
-        }
-        let predicted = SocketAddr::new(IpAddr::V4(v4), port);
-        if !list.contains(&predicted) {
-            list.push(predicted);
-            *extra += 1;
-        }
-        true
-    };
+    let push_port =
+        |v4: Ipv4Addr, port: u16, list: &mut Vec<SocketAddr>, extra: &mut usize| -> bool {
+            if *extra >= MAX_EXTRA_PORTS {
+                return false;
+            }
+            if port == 0 {
+                return true;
+            }
+            let predicted = SocketAddr::new(IpAddr::V4(v4), port);
+            if !list.contains(&predicted) {
+                list.push(predicted);
+                *extra += 1;
+            }
+            true
+        };
 
     for cand in candidates {
         if !matches!(cand.kind, CandidateKind::StunReflexive { .. }) {
@@ -234,7 +280,10 @@ pub fn build_birthday_spray_targets(
         );
         let is_outbound_stun_port = is_sym || !is_static_portmap;
         let is_eligible_public = force_for_public_ipv4
-            && !matches!(cand.kind, CandidateKind::Lan | CandidateKind::VirtualOverlay { .. })
+            && !matches!(
+                cand.kind,
+                CandidateKind::Lan | CandidateKind::VirtualOverlay { .. }
+            )
             && is_globally_routable_public_ipv4(v4);
 
         if !(is_sym || is_eligible_public) {
@@ -344,6 +393,54 @@ fn stun_server_distinct_key(server_addr: SocketAddr) -> SocketAddr {
         // On real networks, require distinct STUN server IPs so two ports on the same host don't skew NAT detection
         SocketAddr::new(norm.ip(), 0)
     }
+}
+
+const STUN_DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn stun_dns_cache() -> &'static Mutex<HashMap<String, (std::time::Instant, SocketAddr)>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, (std::time::Instant, SocketAddr)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn resolve_stun_server_ipv4_cached(server: &str) -> Option<(SocketAddr, bool)> {
+    if let Ok(literal) = server.parse::<SocketAddr>() {
+        return match literal {
+            SocketAddr::V4(v4) if !is_fake_ip_proxy_ipv4(*v4.ip()) => Some((literal, false)),
+            _ => None,
+        };
+    }
+    {
+        let guard = stun_dns_cache().lock();
+        if let Some((at, addr)) = guard.get(server)
+            && at.elapsed() < STUN_DNS_CACHE_TTL
+        {
+            return Some((*addr, true));
+        }
+    }
+    let resolved = tokio::net::lookup_host(server).await.ok()?;
+    // Prefer real IPv4 STUN server addresses, excluding 198.18.0.0/15 Fake-IP TUN hijacks
+    let server_addr = resolved.into_iter().find(|a| match a {
+        SocketAddr::V4(v4) => !is_fake_ip_proxy_ipv4(*v4.ip()),
+        SocketAddr::V6(_) => false,
+    })?;
+    {
+        let mut guard = stun_dns_cache().lock();
+        if guard.len() >= 64 {
+            guard.retain(|_, (at, _)| at.elapsed() < STUN_DNS_CACHE_TTL);
+        }
+        guard.insert(server.to_string(), (std::time::Instant::now(), server_addr));
+    }
+    Some((server_addr, false))
+}
+
+fn evict_stun_dns_cache(server: &str) {
+    stun_dns_cache().lock().remove(server);
+}
+
+/// Clear cached STUN server DNS entries (e.g. after switching networks or DNS servers).
+pub fn clear_stun_dns_cache() {
+    stun_dns_cache().lock().clear();
 }
 
 pub struct PunchingUdpSocket {
@@ -500,11 +597,7 @@ impl PunchingUdpSocket {
         rounds: usize,
         spacing: Duration,
     ) {
-        if rounds == 0
-            || targets
-                .iter()
-                .all(|t| is_legacy_builtin_relay_ipv4(t.ip()))
-        {
+        if rounds == 0 || targets.iter().all(|t| is_legacy_builtin_relay_ipv4(t.ip())) {
             return;
         }
         let tag = self.endpoint_tag();
@@ -708,15 +801,20 @@ impl PunchingUdpSocket {
             let seq_gen = send_counter.clone();
             unordered.push(async move {
                 let fut = async {
-                    let resolved = tokio::net::lookup_host(server).await.ok()?;
-                    // Prefer real IPv4 STUN server addresses, excluding 198.18.0.0/15 Fake-IP TUN hijacks
-                    let server_addr = resolved.into_iter().find(|a| match a {
-                        SocketAddr::V4(v4) => !is_fake_ip_proxy_ipv4(*v4.ip()),
-                        SocketAddr::V6(_) => false,
-                    })?;
+                    let (server_addr, from_cache) = resolve_stun_server_ipv4_cached(server).await?;
                     let send_seq = seq_gen.fetch_add(1, Ordering::Relaxed);
-                    let reflexive = self.probe_single_stun(server_addr, per_server_timeout).await?;
-                    Some((send_seq, server_addr, reflexive))
+                    match self
+                        .probe_single_stun(server_addr, per_server_timeout)
+                        .await
+                    {
+                        Some(reflexive) => Some((send_seq, server_addr, reflexive)),
+                        None => {
+                            if from_cache {
+                                evict_stun_dns_cache(server);
+                            }
+                            None
+                        }
+                    }
                 };
                 tokio::time::timeout(per_server_timeout, fut)
                     .await
@@ -771,15 +869,35 @@ impl PunchingUdpSocket {
 
                 // Complete as soon as `target_distinct` (2) distinct STUN servers observe the SAME
                 // public IP (ensuring both split-tunnel majority voting AND 2-sample Symmetric-NAT
-                // port comparison!), with a tiny 25ms grace drain for sibling packets in flight!
+                // port comparison!).
+                // - Unanimous Cone NAT (all replies agree on exact `(ip, port)` with no split-tunnel
+                //   outlier): return immediately (`0ms` drain)!
+                // - Symmetric NAT or split-tunnel outlier: use a single fixed 15ms drain deadline
+                //   (never resetting per packet) to collect any already-in-flight sibling replies.
                 if same_ip_distinct >= target_distinct {
-                    while let Ok(Some(extra)) =
-                        tokio::time::timeout(Duration::from_millis(25), unordered.next()).await
-                    {
-                        if let Some((s_seq, s_addr, r_addr)) = extra {
-                            let k = stun_server_distinct_key(s_addr);
-                            let _ = record_distinct_ip(&mut distinct_server_ips, k, r_addr);
-                            raw_obs.push((s_seq, k, r_addr));
+                    let norm_refl = normalize_socket_addr(reflexive_addr);
+                    let unanimous_cone = distinct_server_ips.len() == same_ip_distinct
+                        && raw_obs
+                            .iter()
+                            .all(|(_, _, addr)| normalize_socket_addr(*addr) == norm_refl);
+                    if !unanimous_cone {
+                        let drain_deadline =
+                            tokio::time::Instant::now() + Duration::from_millis(15);
+                        loop {
+                            let rem = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match tokio::time::timeout(rem, unordered.next()).await {
+                                Ok(Some(Some((s_seq, s_addr, r_addr)))) => {
+                                    let k = stun_server_distinct_key(s_addr);
+                                    let _ = record_distinct_ip(&mut distinct_server_ips, k, r_addr);
+                                    raw_obs.push((s_seq, k, r_addr));
+                                }
+                                Ok(Some(None)) => continue,
+                                _ => break,
+                            }
                         }
                     }
                     break;
@@ -885,7 +1003,8 @@ impl PunchingUdpSocket {
                     obs_map.remove(&oldest_addr);
                 }
             }
-            let merged_tag = sender_tag.or_else(|| obs_map.get(&peer).and_then(|prev| prev.sender_tag));
+            let merged_tag =
+                sender_tag.or_else(|| obs_map.get(&peer).and_then(|prev| prev.sender_tag));
             let merged_ack = is_ack || obs_map.get(&peer).is_some_and(|prev| prev.is_ack);
             obs_map.insert(
                 peer,

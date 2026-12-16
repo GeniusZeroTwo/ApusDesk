@@ -1,6 +1,7 @@
 #![allow(deprecated)]
 //! Self-signed TLS 1.3 identity, SHA-256 certificate fingerprint pinning, and X25519 rendezvous keys.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +11,10 @@ use parking_lot::Mutex;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls::{
     self, DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    client::{
+        ClientSessionMemoryCache, Resumption,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
     crypto::{ring::default_provider, verify_tls13_signature},
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     server::danger::{ClientCertVerified, ClientCertVerifier},
@@ -51,6 +55,13 @@ pub struct NodeIdentity {
     pub x25519_pubkey: [u8; 32],
     pub rendezvous_room: String,
     pub(crate) signal_key: Arc<Ed25519KeyPair>,
+    client_configs: Arc<Mutex<VecDeque<CachedClientConfig>>>,
+}
+
+struct CachedClientConfig {
+    peer: String,
+    profile: TransportPathProfile,
+    config: quinn::ClientConfig,
 }
 
 impl std::fmt::Debug for NodeIdentity {
@@ -130,7 +141,45 @@ impl NodeIdentity {
             x25519_pubkey: pubkey,
             rendezvous_room,
             signal_key,
+            client_configs: Arc::default(),
         }
+    }
+
+    /// rustls checks verifier and client certificate resolver *identity* on resumption.
+    /// Reuse the whole config across UDP endpoints, scoped to this mTLS identity,
+    /// peer pin and transport profile. TOFU always gets a fresh config.
+    pub(crate) fn dial_config(
+        &self,
+        fingerprint: Option<&str>,
+        profile: TransportPathProfile,
+    ) -> Result<quinn::ClientConfig> {
+        let pin = fingerprint.map(str::trim).filter(|fp| !fp.is_empty());
+        let build = || {
+            build_quinn_client_config_for_profile(
+                pin.map(str::to_owned),
+                Arc::default(),
+                Some(self),
+                profile,
+            )
+        };
+        let Some(peer) = pin else { return build() };
+        let mut configs = self.client_configs.lock();
+        if let Some(cached) = configs
+            .iter()
+            .find(|c| c.profile == profile && c.peer.eq_ignore_ascii_case(peer))
+        {
+            return Ok(cached.config.clone());
+        }
+        let config = build()?;
+        if configs.len() >= 64 {
+            configs.pop_front();
+        }
+        configs.push_back(CachedClientConfig {
+            peer: peer.to_owned(),
+            profile,
+            config: config.clone(),
+        });
+        Ok(config)
     }
 
     pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig> {
@@ -154,6 +203,11 @@ impl NodeIdentity {
             .with_single_cert(vec![cert], key)
             .context("invalid server TLS certificate/key")?;
         tls_cfg.alpn_protocols = vec![ZEROTWO_ALPN.to_vec()];
+        // Keep rustls's bounded, stateful single-use session store. Stateless tickets
+        // disable early data; different profiles advertise incompatible flow limits.
+        tls_cfg.send_tls13_tickets = 4;
+        // RFC 9001 Section 4.6.1 requires `max_early_data_size == u32::MAX` for QUIC 0-RTT.
+        tls_cfg.max_early_data_size = u32::MAX;
 
         let quic_tls = QuicServerConfig::try_from(tls_cfg)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
@@ -286,9 +340,12 @@ pub fn build_quinn_client_config_for_profile(
     client_identity: Option<&NodeIdentity>,
     profile: TransportPathProfile,
 ) -> Result<quinn::ClientConfig> {
+    let normalized_expected = expected_fingerprint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let provider = Arc::new(default_provider());
     let verifier = Arc::new(PinnedFingerprintVerifier {
-        expected_fingerprint: expected_fingerprint.map(|s| s.trim().to_ascii_lowercase()),
+        expected_fingerprint: normalized_expected.clone(),
         observed_fingerprint: observed_fingerprint_out,
         provider: provider.clone(),
     });
@@ -308,6 +365,15 @@ pub fn build_quinn_client_config_for_profile(
         builder.with_no_client_auth()
     };
     tls_cfg.alpn_protocols = vec![ZEROTWO_ALPN.to_vec()];
+    // Enable per-peer isolated TLS 1.3 PSK session resumption + QUIC 0-RTT ONLY when BOTH the
+    // server certificate fingerprint is pinned AND a client mTLS identity is presented (so tickets
+    // never collide under shared `ZEROTWO_SNI = "zerotwo.p2p"` and TOFU dials stay full 1-RTT).
+    if client_identity.is_some() && normalized_expected.is_some() {
+        tls_cfg.resumption = Resumption::store(Arc::new(ClientSessionMemoryCache::new(8)));
+        tls_cfg.enable_early_data = true;
+    } else {
+        tls_cfg.resumption = Resumption::disabled();
+    }
 
     let quic_tls = QuicClientConfig::try_from(tls_cfg)?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
@@ -440,6 +506,15 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+/// Extract the SHA-256 hex fingerprint of the verified peer's leaf TLS 1.3 certificate directly
+/// from an established `quinn::Connection`, avoiding per-candidate `ClientConfig` allocations.
+pub fn extract_peer_cert_fingerprint(conn: &quinn::Connection) -> String {
+    conn.peer_identity()
+        .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
+        .and_then(|certs| certs.first().map(|c| sha256_hex(c.as_ref())))
+        .unwrap_or_default()
 }
 
 /// Constant-time byte slice equality check for fingerprints and tokens.

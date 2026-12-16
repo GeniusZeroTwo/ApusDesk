@@ -32,7 +32,8 @@ use zerotwo_capture::{
     tighten_dirty_rects_mcu_aligned, win_fast_gdi::recycle_rgba_buffer,
 };
 use zerotwo_control::{
-    ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, check_platform_permissions,
+    ControlBackend, HostOverlayState, KillSwitch, NativeControlBackend, PlatformPermissionStatus,
+    check_platform_permissions,
 };
 use zerotwo_net::{
     DEFAULT_BIRTHDAY_SPRAY_DURATION, DEFAULT_BIRTHDAY_SPRAY_PORTS, TransportPathProfile,
@@ -41,12 +42,12 @@ use zerotwo_net::{
     is_local_virtual_overlay_ip, normalize_socket_addr,
 };
 use zerotwo_proto::{
-    ActionSource, AgentEvent, AgentEventKind, CandidateKind, CoordSpace, CursorPositionDatagram,
-    CursorShapeDatagram, FastPointerDatagram, FastScrollDatagram, ImageFormat, KeyboardCommand,
-    LiveMediaCodec, MediaPipeline, MediaRect, MediaStatsDatagram, MouseCommand, PermissionLevel,
-    QUIC_CLOSE_CODE_HOST_SHUTDOWN, QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest,
-    RpcResponse, SystemInfo, UniMediaFrame, frame_gop_stream_packet, now_unix_ms, read_frame,
-    seq_is_newer, write_frame,
+    ActionSource, AgentEvent, AgentEventKind, CandidateAddr, CandidateKind, CoordSpace,
+    CursorPositionDatagram, CursorShapeDatagram, FastPointerDatagram, FastScrollDatagram,
+    ImageFormat, KeyboardCommand, LiveMediaCodec, MediaPipeline, MediaRect, MediaStatsDatagram,
+    MonitorInfo, MouseCommand, PermissionLevel, QUIC_CLOSE_CODE_HOST_SHUTDOWN,
+    QUIC_CLOSE_REASON_HOST_SHUTDOWN, RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo,
+    UniMediaFrame, frame_gop_stream_packet, now_unix_ms, read_frame, seq_is_newer, write_frame,
 };
 
 const MAX_EVENT_LOG: usize = 256;
@@ -160,6 +161,13 @@ impl Default for LiveStreamSpec {
     }
 }
 
+type CachedSysProbes = (
+    Instant,
+    Vec<MonitorInfo>,
+    Vec<CandidateAddr>,
+    PlatformPermissionStatus,
+);
+
 /// Shared state of the controlled-side ZeroTwo Agent.
 #[derive(Clone)]
 pub struct AgentCore {
@@ -173,6 +181,7 @@ pub struct AgentCore {
     next_session_id: Arc<AtomicU32>,
     overlay_tx: Arc<watch::Sender<HostOverlayState>>,
     host_endpoint: Arc<Mutex<Option<ZeroTwoEndpoint>>>,
+    cached_sys_probes: Arc<Mutex<Option<CachedSysProbes>>>,
     drop_dir: Option<PathBuf>,
 }
 
@@ -213,6 +222,7 @@ impl AgentCore {
             next_session_id: Arc::new(AtomicU32::new(1)),
             overlay_tx: Arc::new(overlay_tx),
             host_endpoint: Arc::new(Mutex::new(None)),
+            cached_sys_probes: Arc::new(Mutex::new(None)),
             drop_dir: dirs::download_dir().map(|p| p.join("ApusDesk")),
         }
     }
@@ -294,14 +304,62 @@ impl AgentCore {
         self.events.lock().push(kind);
     }
 
-    pub fn build_system_info(&self) -> SystemInfo {
-        let cfg = self.config.lock().clone();
+    fn probe_and_cache_sys_info(
+        &self,
+        cfg: &AgentConfig,
+    ) -> (
+        Vec<MonitorInfo>,
+        Vec<CandidateAddr>,
+        PlatformPermissionStatus,
+    ) {
         let monitors = self.capture.list_monitors().unwrap_or_default();
-        let virtual_ips = discover_local_candidates(cfg.bound_port, cfg.allow_ipv6)
-            .into_iter()
-            .filter(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
-            .collect();
+        let virtual_ips: Vec<CandidateAddr> =
+            discover_local_candidates(cfg.bound_port, cfg.allow_ipv6)
+                .into_iter()
+                .filter(|c| matches!(c.kind, CandidateKind::VirtualOverlay { .. }))
+                .collect();
         let perms = check_platform_permissions();
+        *self.cached_sys_probes.lock() =
+            Some((Instant::now(), monitors.clone(), virtual_ips.clone(), perms));
+        (monitors, virtual_ips, perms)
+    }
+
+    /// Pre-populate the short-TTL OS monitor/interface/permission probe cache in the background so
+    /// incoming `Authenticate` handshakes reply in <1ms without blocking on OS display/TCC APIs.
+    pub fn prewarm_system_info_cache(&self) {
+        let this = self.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let cfg = this.config.lock().clone();
+                let _ = this.probe_and_cache_sys_info(&cfg);
+            });
+        }
+    }
+
+    pub fn build_system_info(&self) -> SystemInfo {
+        self.build_system_info_inner(false)
+    }
+
+    /// Fast `Authenticate`-path `SystemInfo` builder that reuses cached OS monitor / interface /
+    /// permission probes for up to 5 seconds (always reading live permission & kill-switch state).
+    pub fn build_system_info_cached(&self) -> SystemInfo {
+        self.build_system_info_inner(true)
+    }
+
+    fn build_system_info_inner(&self, allow_cache: bool) -> SystemInfo {
+        const SYS_PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
+        let cfg = self.config.lock().clone();
+        let cached = if allow_cache {
+            let guard = self.cached_sys_probes.lock();
+            guard
+                .as_ref()
+                .filter(|(at, ..)| at.elapsed() < SYS_PROBE_CACHE_TTL)
+                .map(|(_, m, v, p)| (m.clone(), v.clone(), *p))
+        } else {
+            None
+        };
+        let (monitors, virtual_ips, perms) =
+            cached.unwrap_or_else(|| self.probe_and_cache_sys_info(&cfg));
 
         SystemInfo {
             hostname: cfg.hostname,
@@ -389,6 +447,7 @@ impl AgentCore {
     /// on external Virtual Overlays like Tailscale / WireGuard / EasyTier / ZeroTier).
     pub async fn serve_endpoint(&self, endpoint: ZeroTwoEndpoint) {
         self.bind_endpoint(endpoint.clone());
+        self.prewarm_system_info_cache();
         let id = endpoint.identity();
         let direct_cfg = id
             .build_quinn_server_config_for_profile(TransportPathProfile::DirectPhysical)
@@ -400,10 +459,8 @@ impl AgentCore {
             .map(Arc::new);
 
         while let Some(incoming) = endpoint.accept().await {
-            let profile = select_incoming_server_path_profile(
-                incoming.remote_address(),
-                incoming.local_ip(),
-            );
+            let profile =
+                select_incoming_server_path_profile(incoming.remote_address(), incoming.local_ip());
 
             let chosen_cfg = match profile {
                 TransportPathProfile::VirtualOverlay => overlay_cfg.clone(),
@@ -419,13 +476,21 @@ impl AgentCore {
                     None => incoming.accept(),
                 };
                 match connecting_res {
-                    Ok(connecting) => match connecting.await {
-                        Ok(conn) => {
+                    Ok(connecting) => match connecting.into_0rtt() {
+                        Ok((conn, zero_rtt_accepted)) => {
                             #[cfg(windows)]
                             let _qos = qos_socket.prioritize_peer(conn.remote_address());
-                            core.serve_connection(conn).await
+                            core.serve_connection_with_0rtt(conn, Some(zero_rtt_accepted))
+                                .await
                         }
-                        Err(e) => tracing::debug!("incoming QUIC handshake failed: {e}"),
+                        Err(connecting) => match connecting.await {
+                            Ok(conn) => {
+                                #[cfg(windows)]
+                                let _qos = qos_socket.prioritize_peer(conn.remote_address());
+                                core.serve_connection(conn).await
+                            }
+                            Err(e) => tracing::debug!("incoming QUIC handshake failed: {e}"),
+                        },
                     },
                     Err(e) => tracing::debug!("incoming QUIC accept failed: {e}"),
                 }
@@ -435,6 +500,47 @@ impl AgentCore {
 
     /// Serve a single QUIC connection (Bi-Streams for RPC + Datagrams for 60fps media & fast mouse).
     pub async fn serve_connection(&self, conn: Connection) {
+        self.serve_connection_with_0rtt(conn, None).await;
+    }
+
+    /// Serve a QUIC connection with optional 0-RTT early-data acceptance.
+    ///
+    /// Strict replay-safety invariant:
+    /// - ONLY `RpcRequest::Authenticate` (idempotent auth verification + optional read-only
+    ///   `initial_stream` startup) may execute before `zero_rtt_accepted` confirms the 1-RTT
+    ///   handshake.
+    /// - ALL mutating/sensitive RPCs (`ExecShell`, `MouseAction`, `KeyboardAction`, `FileWrite`,
+    ///   `FileDrop`, `ClipboardSet`, `SetKillSwitch`, etc.) AND fast pointer/scroll datagrams wait
+    ///   until the 1-RTT handshake is cryptographically confirmed (`handshake_confirmed == true`).
+    async fn serve_connection_with_0rtt(
+        &self,
+        conn: Connection,
+        zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
+    ) {
+        let (confirmed_tx, confirmed) = watch::channel(zero_rtt_accepted.is_none());
+        let serving = self.serve_gated_connection(conn.clone(), confirmed);
+        tokio::pin!(serving);
+        if let Some(handshake) = zero_rtt_accepted {
+            tokio::select! {
+                _ = &mut serving => return,
+                _ = handshake => {
+                    // The result bool is client-only. A failed handshake also
+                    // wakes this future, but must never unlock control RPCs.
+                    if conn.close_reason().is_none() && conn.peer_identity().is_some() {
+                        confirmed_tx.send_replace(true);
+                    }
+                }
+            }
+        }
+        drop(confirmed_tx);
+        serving.await;
+    }
+
+    async fn serve_gated_connection(
+        &self,
+        conn: Connection,
+        handshake_confirmed: watch::Receiver<bool>,
+    ) {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         self.active_connections
             .lock()
@@ -454,13 +560,14 @@ impl AgentCore {
         // 1. Background task: receive fast human pointer QUIC Datagrams
         let dgram_conn = conn.clone();
         let dgram_auth = authenticated.clone();
+        let dgram_hc = handshake_confirmed.clone();
         let dgram_core = self.clone();
         let dgram_cursor_nudge = cursor_nudge.clone();
         let dgram_task = tokio::spawn(async move {
             let mut highest_seq: Option<u32> = None;
             let mut highest_scroll_seq: Option<u32> = None;
             while let Ok(pkt) = dgram_conn.read_datagram().await {
-                if !dgram_auth.load(Ordering::Acquire) {
+                if !dgram_auth.load(Ordering::Acquire) || !*dgram_hc.borrow() {
                     continue;
                 }
                 if dgram_core.permission() < PermissionLevel::ControlInput {
@@ -544,8 +651,7 @@ impl AgentCore {
                 // accepting stream #0 always receive Frame 0 (`keyframe == true`), then immediately
                 // transmit any static-screen cursor transitions (including transitions during Frame 0
                 // capture or across mid-session `ConfigureLiveStream` FPS/quality/resolution changes!).
-                let can_emit =
-                    !spec.prefer_uni_stream || cursor_uni_ready.load(Ordering::Acquire);
+                let can_emit = !spec.prefer_uni_stream || cursor_uni_ready.load(Ordering::Acquire);
                 if can_emit {
                     let cur_shape = cursor_core.control.query_cursor_shape();
                     // Send independently of video so physical mouse movements are
@@ -825,6 +931,7 @@ impl AgentCore {
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
             let core = self.clone();
             let auth_flag = authenticated.clone();
+            let mut confirmed = handshake_confirmed.clone();
             let stream_tx = stream_tx.clone();
             let kf_notify = keyframe_notify.clone();
             let cur_nudge = cursor_nudge.clone();
@@ -842,13 +949,20 @@ impl AgentCore {
                     }
                 };
 
-                let is_auth_attempt = matches!(req, RpcRequest::Authenticate { .. });
+                let auth_name = match &req {
+                    RpcRequest::Authenticate { client_name, .. } => Some(client_name.clone()),
+                    _ => None,
+                };
+                if auth_name.is_none()
+                    && (confirmed.wait_for(|ready| *ready).await.is_err()
+                        || peer_conn.close_reason().is_some())
+                {
+                    return;
+                }
                 let is_mouse_op = matches!(req, RpcRequest::MouseAction { .. });
                 let resp = core
                     .dispatch_rpc(
-                        session_id,
                         req,
-                        remote_addr.to_string(),
                         &auth_flag,
                         &stream_tx,
                         &kf_notify,
@@ -859,7 +973,7 @@ impl AgentCore {
                 if is_mouse_op {
                     cur_nudge.notify_one();
                 }
-                let auth_rejected = is_auth_attempt
+                let auth_rejected = auth_name.is_some()
                     && matches!(&resp, RpcResponse::Error { code, .. } if code == "auth_failed");
 
                 let _ = write_frame(&mut send, &resp).await;
@@ -868,6 +982,31 @@ impl AgentCore {
                 if auth_rejected {
                     let _ = send.stopped().await;
                     peer_conn.close(1u32.into(), b"auth_failed");
+                } else if let Some(client_name) = auth_name
+                    && matches!(resp, RpcResponse::AuthOk { .. })
+                    && confirmed.wait_for(|ready| *ready).await.is_ok()
+                {
+                    // An early Authenticate can prepare media, but not change the
+                    // visible peer list or generate audit events before confirmation.
+                    let mut peers = core.active_peers.lock();
+                    if peer_conn.close_reason().is_some() {
+                        return;
+                    }
+                    if let Some(existing) = peers.iter_mut().find(|(id, _)| *id == session_id) {
+                        existing.1 = client_name.clone();
+                    } else {
+                        peers.push((session_id, client_name.clone()));
+                    }
+                    core.overlay_tx.send_modify(|st| {
+                        st.active_sessions = peers.len();
+                        st.client_name = Some(client_name.clone());
+                        st.recompute_visibility();
+                    });
+                    drop(peers);
+                    core.record_event(AgentEventKind::ClientAuthenticated {
+                        client_name,
+                        remote_addr: remote_addr.to_string(),
+                    });
                 }
             });
         }
@@ -878,6 +1017,9 @@ impl AgentCore {
         if authenticated.load(Ordering::Acquire) {
             let (remaining_count, remaining_name) = {
                 let mut peers = self.active_peers.lock();
+                if !peers.iter().any(|(id, _)| *id == session_id) {
+                    return;
+                }
                 peers.retain(|(id, _)| *id != session_id);
                 (peers.len(), peers.last().map(|(_, name)| name.clone()))
             };
@@ -902,9 +1044,7 @@ impl AgentCore {
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_rpc(
         &self,
-        session_id: u32,
         req: RpcRequest,
-        remote_addr: String,
         authenticated: &AtomicBool,
         stream_tx: &watch::Sender<LiveStreamSpec>,
         keyframe_notify: &Notify,
@@ -914,32 +1054,33 @@ impl AgentCore {
         // Gate all non-Authenticate calls until session is authenticated
         if let RpcRequest::Authenticate {
             pairing_token,
-            client_name,
+            initial_stream,
+            ..
         } = req
         {
             let expected_tok = self.pairing_token();
             if constant_time_eq_hex(pairing_token.trim().as_bytes(), expected_tok.as_bytes()) {
                 authenticated.store(true, Ordering::Release);
-                let active_count = {
-                    let mut peers = self.active_peers.lock();
-                    if let Some(existing) = peers.iter_mut().find(|(id, _)| *id == session_id) {
-                        existing.1 = client_name.clone();
-                    } else {
-                        peers.push((session_id, client_name.clone()));
-                    }
-                    peers.len()
+                let live_stream_started = if let Some(cfg) = initial_stream {
+                    force_idr_pending.store(true, Ordering::Release);
+                    let _ = stream_tx.send(LiveStreamSpec {
+                        enabled: true,
+                        monitor_id: cfg.monitor_id,
+                        fps: cfg.fps.clamp(1, 60),
+                        max_dimension: cfg.max_dimension.clamp(320, 7680),
+                        quality: cfg.quality.clamp(20, 100),
+                        codec: cfg.codec,
+                        prefer_uni_stream: cfg.prefer_uni_stream,
+                        hide_cursor: cfg.hide_cursor,
+                        supports_gop_stream: cfg.supports_gop_stream,
+                    });
+                    true
+                } else {
+                    false
                 };
-                self.overlay_tx.send_modify(|st| {
-                    st.active_sessions = active_count;
-                    st.client_name = Some(client_name.clone());
-                    st.recompute_visibility();
-                });
-                self.record_event(AgentEventKind::ClientAuthenticated {
-                    client_name,
-                    remote_addr,
-                });
                 return RpcResponse::AuthOk {
-                    system: self.build_system_info(),
+                    system: self.build_system_info_cached(),
+                    live_stream_started,
                 };
             } else {
                 return RpcResponse::Error {
@@ -2048,9 +2189,9 @@ pub fn compute_adaptive_media_policy(
     );
     // A slot is held from encode start through the final packet's ACK. Allow
     // one delayed ACK (25ms) and one frame for encoding, up to 16 in-flight frames.
-    let max_inflight_frames =
-        (1 + ((rtt_ms.min(1000) + 25) * u64::from(effective_fps)).div_ceil(1000)).clamp(2, 16)
-            as u32;
+    let max_inflight_frames = (1
+        + ((rtt_ms.min(1000) + 25) * u64::from(effective_fps)).div_ceil(1000))
+    .clamp(2, 16) as u32;
 
     if rtt_ms >= 100 {
         if rtt_ms >= 200 {
@@ -2260,8 +2401,8 @@ impl H264RateController {
                     let diff = u64::from(candidate.abs_diff(prev));
                     let deadband_ok = diff.saturating_mul(100)
                         >= u64::from(prev).saturating_mul(Self::DEADBAND_PCT);
-                    let hit_extremum =
-                        (candidate == floor && prev > floor) || (candidate == ceiling && prev < ceiling);
+                    let hit_extremum = (candidate == floor && prev > floor)
+                        || (candidate == ceiling && prev < ceiling);
                     if deadband_ok || hit_extremum {
                         self.applied_bps = Some(candidate);
                         self.last_updated_at = Some(now);
@@ -2743,8 +2884,7 @@ async fn run_overlapped_uni_media_pipeline(
 ) {
     // Hold macOS `NSActivityUserInitiated | NSActivityLatencyCritical` solely while live streaming
     // is active; released automatically on `_activity_guard` drop for zero idle battery drain.
-    let _activity_guard =
-        LiveStreamActivityGuard::acquire("ApusDesk Live Remote Desktop Stream");
+    let _activity_guard = LiveStreamActivityGuard::acquire("ApusDesk Live Remote Desktop Stream");
     let inflight = Arc::new(InflightTracker::default());
     let initial_rtt_us = media_conn
         .stats()
@@ -2983,8 +3123,8 @@ async fn run_overlapped_uni_media_pipeline(
                 live_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
                 Ordering::Relaxed,
             );
-            let size_allowance_ms = (pkt.wire_bytes.len() as u64 / 20)
-                .min(if pkt.is_keyframe { 5500 } else { 1800 });
+            let size_allowance_ms =
+                (pkt.wire_bytes.len() as u64 / 20).min(if pkt.is_keyframe { 5500 } else { 1800 });
             let base_ms = (live_rtt.as_millis() as u64)
                 .saturating_mul(8)
                 .max(if pkt.is_keyframe { 2200 } else { 1200 });
@@ -3167,7 +3307,8 @@ async fn run_overlapped_uni_media_pipeline(
                     let enqueued_at = Instant::now();
                     gop.expected_udp_tx = target_tx;
                     let _ = gop.total_send_backlog(post_tx, 0);
-                    gop.pending_tx_watermarks.push_back((enqueued_at, target_tx));
+                    gop.pending_tx_watermarks
+                        .push_back((enqueued_at, target_tx));
                     let (cnt, head_wm) = gop.congested_unsent_state(post_tx, enqueued_at, post_rtt);
                     store_gop_unsent(cnt, head_wm);
                     gop.spawn_inflight_release(
@@ -3213,13 +3354,14 @@ async fn run_overlapped_uni_media_pipeline(
             let mut prev_rgba: Option<Arc<zerotwo_capture::RgbaImage>> = None;
             let mut prev_gpu_token: Option<(usize, u32, u32)> = None;
 
-            let clear_prev = |rgba_slot: &mut Option<Arc<zerotwo_capture::RgbaImage>>,
-                              gpu_slot: &mut Option<(usize, u32, u32)>| {
-                if let Some(old) = rgba_slot.take() {
-                    LiveFrame::Rgba(old).recycle();
-                }
-                *gpu_slot = None;
-            };
+            let clear_prev =
+                |rgba_slot: &mut Option<Arc<zerotwo_capture::RgbaImage>>,
+                 gpu_slot: &mut Option<(usize, u32, u32)>| {
+                    if let Some(old) = rgba_slot.take() {
+                        LiveFrame::Rgba(old).recycle();
+                    }
+                    *gpu_slot = None;
+                };
 
             while let Ok(job) = enc_job_rx.recv() {
                 if worker_reset_prev.swap(false, Ordering::AcqRel) {
@@ -3260,8 +3402,7 @@ async fn run_overlapped_uni_media_pipeline(
 
                     let mut is_reset = force_idr
                         || if gpu_input {
-                            prev_gpu_token
-                                .is_none_or(|(_, pw, ph)| (pw, ph) != (img_w, img_h))
+                            prev_gpu_token.is_none_or(|(_, pw, ph)| (pw, ph) != (img_w, img_h))
                         } else {
                             prev_rgba
                                 .as_ref()
@@ -3276,8 +3417,7 @@ async fn run_overlapped_uni_media_pipeline(
                         } else {
                             ALL_DIRTY_TILES_MASK
                         }
-                    } else if let (Some(prev), Some(cur_arc)) =
-                        (prev_rgba.as_ref(), pixels.rgba())
+                    } else if let (Some(prev), Some(cur_arc)) = (prev_rgba.as_ref(), pixels.rgba())
                     {
                         if Arc::ptr_eq(prev, cur_arc) {
                             0
@@ -3391,10 +3531,9 @@ async fn run_overlapped_uni_media_pipeline(
 
                     // 2. Multi-Core Parallel SIMD Dirty-Rect & 4-Band JPEG / Lossless WebP Pipeline
                     let LiveFrame::Rgba(cur_arc) = pixels else {
-                        worker_errors
-                            .lock()
-                            .texture
-                            .get_or_insert_with(|| "Hardware video texture input unavailable".into());
+                        worker_errors.lock().texture.get_or_insert_with(|| {
+                            "Hardware video texture input unavailable".into()
+                        });
                         clear_prev(&mut prev_rgba, &mut prev_gpu_token);
                         return Ok(None);
                     };
@@ -3807,8 +3946,7 @@ async fn run_overlapped_uni_media_pipeline(
                     );
                     let is_idr_event = force_idr || (is_video_codec && step.is_keyframe);
                     if is_idr_event {
-                        idr_warmup_until =
-                            Some(Instant::now() + idr_warmup_window(live_snap.rtt));
+                        idr_warmup_until = Some(Instant::now() + idr_warmup_window(live_snap.rtt));
                         budget = MotionBudget::default();
                     } else if step.had_motion {
                         let now_inst = Instant::now();
@@ -3981,6 +4119,77 @@ async fn run_overlapped_uni_media_pipeline(
 mod tests {
     use super::*;
     use crate::autohost::{PersistedMeshSettings, load_mesh_settings_from, save_mesh_settings_to};
+
+    #[tokio::test]
+    async fn early_auth_does_not_unlock_control_until_handshake_confirmation() {
+        use zerotwo_capture::{DpiMapper, SyntheticScreenCapturer};
+        use zerotwo_control::MockControlBackend;
+        use zerotwo_net::NodeIdentity;
+
+        for confirm in [false, true] {
+            let bind = || {
+                ZeroTwoEndpoint::bind_addr(
+                    "127.0.0.1:0".parse().unwrap(),
+                    NodeIdentity::generate().unwrap(),
+                )
+                .unwrap()
+            };
+            let server = bind();
+            let addr = server.local_addr().unwrap();
+            let pin = server.identity().fingerprint_hex.clone();
+            let agent = AgentCore::new(
+                AgentConfig::new("gate-test", PermissionLevel::FullAccess, addr.port()),
+                CaptureService::new(
+                    Arc::new(SyntheticScreenCapturer::default()),
+                    Arc::new(DpiMapper::new()),
+                ),
+                Arc::new(MockControlBackend::new()),
+                KillSwitch::new(),
+            );
+            // Hold just the confirmation signal to deterministically exercise the
+            // replay window using real RPC streams, even on a fast loopback socket.
+            let (tx, rx) = watch::channel(false);
+            let core = agent.clone();
+            let serving = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                core.serve_gated_connection(conn, rx).await;
+            });
+            let session = bind()
+                .connect_direct_immediate(
+                    addr,
+                    "gate-test",
+                    Some(pin),
+                    "viewer",
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let rpc = session.rpc(RpcRequest::SetKillSwitch {
+                tripped: true,
+                reason: None,
+                source: ActionSource::HumanGui,
+            });
+            tokio::pin!(rpc);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut rpc)
+                    .await
+                    .is_err()
+            );
+            assert!(agent.active_controller_names().is_empty());
+            assert!(!agent.kill_switch.is_tripped());
+            if confirm {
+                tx.send_replace(true);
+            }
+            drop(tx);
+            let result = tokio::time::timeout(Duration::from_secs(2), rpc)
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), confirm);
+            assert_eq!(agent.kill_switch.is_tripped(), confirm);
+            session.close("done");
+            serving.await.unwrap();
+        }
+    }
 
     #[test]
     fn motion_budget_only_downscales_sustained_encoder_or_transport_pressure() {
@@ -4165,7 +4374,12 @@ mod tests {
         // and `encode_time = 4ms`: with `waited` exempted (`accounted_busy = 4ms`), 4K is NOT downscaled!
         for _ in 0..10 {
             assert_eq!(
-                budget.observe(Duration::from_millis(40), Duration::from_millis(4), 60, 3840),
+                budget.observe(
+                    Duration::from_millis(40),
+                    Duration::from_millis(4),
+                    60,
+                    3840
+                ),
                 None
             );
         }
@@ -4379,7 +4593,10 @@ mod tests {
             std::fs::write(&tmp, serde_json::to_vec(&legacy).unwrap()).unwrap();
             let migrated = load_mesh_settings_from(&tmp);
             assert_eq!(migrated.preset, "builtin");
-            assert_eq!(migrated.effective_broker(), zerotwo_net::DEFAULT_SIGNAL_ENDPOINT);
+            assert_eq!(
+                migrated.effective_broker(),
+                zerotwo_net::DEFAULT_SIGNAL_ENDPOINT
+            );
             assert!(migrated.custom_broker.is_empty());
             assert_eq!(migrated.mesh_key, "team");
         }

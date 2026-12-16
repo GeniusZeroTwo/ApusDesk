@@ -26,8 +26,15 @@ socket2.workspace = true
 if-addrs.workspace = true
 ring.workspace = true
 tokio-tungstenite.workspace = true
+tokio-rustls.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 rustls-native-certs.workspace = true
 dirs.workspace = true
+
+[dev-dependencies]
+h2 = "0.4"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
