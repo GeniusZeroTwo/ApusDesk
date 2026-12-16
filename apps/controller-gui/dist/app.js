@@ -4676,7 +4676,7 @@
     });
   });
 
-  // ==================== 软件二进制热更新 (Cloudflare Pages 免绑卡直连 + ML-DSA-65 后量子签名) ====================
+  // ==================== 软件二进制热更新 (GitHub Releases 下载网关 + ML-DSA-65 后量子签名) ====================
   function hostFromBaseUrl(url) {
     return String(url || "https://dl.alienware.eu.org")
       .replace(/^https?:\/\//i, "")
@@ -4862,7 +4862,7 @@
         if (descInFlight) {
           descInFlight.style.color = "";
           descInFlight.textContent =
-            "正在通过 Cloudflare Pages 自定义域名直连拉取并核验 ML-DSA-65 后量子版本清单...";
+            "正在获取版本清单并核验 ML-DSA-65 签名...";
         }
       }
       if (updateCheckPromise) {
@@ -4881,7 +4881,7 @@
     }
     if (updateCheckManual && desc) {
       desc.style.color = "";
-      desc.textContent = "正在通过 Cloudflare Pages 自定义域名直连拉取并核验 ML-DSA-65 后量子版本清单...";
+      desc.textContent = "正在获取版本清单并核验 ML-DSA-65 签名...";
     }
 
     updateCheckPromise = (async () => {
@@ -5010,7 +5010,7 @@
     if (saveBtn) saveBtn.disabled = true;
     if (progWrap) progWrap.classList.remove("hidden");
     if (progFill) progFill.style.width = "2%";
-    if (progText) progText.textContent = "正在连接国内 Cloudflare Pages 高速源并准备下载...";
+    if (progText) progText.textContent = "正在连接更新源并准备下载...";
 
     try {
       await invoke("install_app_update");

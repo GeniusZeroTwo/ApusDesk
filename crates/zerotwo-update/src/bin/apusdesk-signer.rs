@@ -31,9 +31,9 @@ fn print_usage() {
          Options for `sign-manifest`:\n\
            --version <VER>          Release version / tag (e.g. v0.8.1 or 0.8.1)\n\
            --output <PATH>          Output path for signed latest.json\n\
-           --base-url <URL>         Cloudflare Pages custom domain (default: {DEFAULT_UPDATE_BASE_URL})\n\
+           --base-url <URL>         Download gateway (default: {DEFAULT_UPDATE_BASE_URL})\n\
            --github-repo <REPO>     Fallback GitHub repo owner/name (default: {DEFAULT_GITHUB_REPO}, `none` to omit)\n\
-           --release-tag <TAG>      Tag folder name on Cloudflare Pages / GitHub Release (default: v<VERSION>)\n\
+           --release-tag <TAG>      GitHub Release tag (default: v<VERSION>)\n\
            --cf-pages-25mib-fallback Omit Cloudflare Pages URL for any asset > 25 MiB and route it directly to GitHub Releases\n\
            --enforce-cf-pages-limit Fail if any signed asset exceeds Cloudflare Pages 25 MiB single-file limit\n\
            --notes <TEXT>           Release notes string\n\
@@ -287,10 +287,6 @@ fn cmd_sign_manifest(args: &[String]) -> Result<()> {
                 include_primary_url = false;
                 eprintln!(
                     "警告: 平台 {platform} 产物 {artifact} 体积 ({size} bytes) 超出 Cloudflare Pages 单文件 25 MiB 上限，已从 latest.json 省略 Pages 链接并直连 GitHub Releases 兜底源"
-                );
-            } else {
-                eprintln!(
-                    "警告: 平台 {platform} 产物 {artifact} 体积 ({size} bytes) 超出 Cloudflare Pages 单文件 25 MiB 上限，建议确认主源支持 >25 MiB 文件或启用 --cf-pages-25mib-fallback"
                 );
             }
         }

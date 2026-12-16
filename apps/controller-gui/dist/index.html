@@ -438,8 +438,8 @@
         <section id="update-settings-card" class="settings-card">
           <div class="card-head compact">
             <div>
-              <h2>软件热更新（国内免绑卡 Pages 直连 · ML-DSA-65 后量子签名校验）</h2>
-              <p class="card-sub">默认通过 dl.alienware.eu.org (Cloudflare Pages 静态托管 · 免绑卡零扣费风险) 三网直连拉取，自动回退 GitHub Releases；所有更新包均强制核验 NIST FIPS 204 ML-DSA-65 后量子公钥签名与防降级策略。</p>
+              <h2>软件热更新（ML-DSA-65 后量子签名校验）</h2>
+              <p class="card-sub">默认通过 dl.alienware.eu.org 下载网关获取更新，失败时自动直连 GitHub Releases。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
             </div>
             <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · dl.alienware.eu.org</span>
           </div>
@@ -478,7 +478,7 @@
           <div class="form-row">
             <div>
               <label class="form-title" for="update-mirror-input">优选下载域名 / CNAME 镜像源（可选）</label>
-              <div class="form-desc">留空默认直连 https://dl.alienware.eu.org；也可填写自有 Cloudflare Pages 优选 CNAME 镜像域名（必须 https://）进一步跑满带宽</div>
+              <div class="form-desc">留空使用默认下载网关 https://dl.alienware.eu.org；也可填写自己的 HTTPS 镜像地址。</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input
@@ -491,7 +491,7 @@
           </div>
 
           <div class="mesh-actions-foot">
-            <span id="update-feedback-msg" class="foot-tip">主源 dl.alienware.eu.org（Cloudflare Pages 免绑卡不限流直连）+ GitHub Releases 自动多源兜底</span>
+            <span id="update-feedback-msg" class="foot-tip">默认使用 dl.alienware.eu.org 下载网关，失败时自动直连 GitHub Releases。</span>
             <div class="hero-foot-btns">
               <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
             </div>

@@ -17,7 +17,7 @@ use crate::url_guard::validate_download_url;
 
 pub const CURRENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
-/// Default cardless zero-billing Cloudflare Pages custom domain in `alienware.eu.org` for mainland China direct pull.
+/// Official GitHub Releases download gateway.
 pub const DEFAULT_UPDATE_BASE_URL: &str = "https://dl.alienware.eu.org";
 
 /// Compatibility alias for `DEFAULT_UPDATE_BASE_URL`.
@@ -43,7 +43,7 @@ pub const MAX_ASSET_URLS: usize = 16;
 pub struct PlatformUpdateAsset {
     /// Pure basename of the update package (e.g. `ApusDesk-0.8.1-macos-arm64.app.tar.gz` or `ApusDesk-0.8.1-windows-x64.zip`).
     pub artifact: String,
-    /// Ordered HTTPS download URLs (Cloudflare Pages custom domain primary -> GitHub Releases fallback).
+    /// Ordered HTTPS download URLs (download gateway -> direct GitHub Releases fallback).
     pub urls: Vec<String>,
     /// 64-char lowercase hex SHA-256 of the exact package bytes.
     pub sha256: String,

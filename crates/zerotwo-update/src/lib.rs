@@ -1,5 +1,5 @@
 //! `zerotwo-update`: Post-Quantum (NIST FIPS 204 ML-DSA-65) signed binary hot-updater
-//! with cardless Cloudflare Pages custom-domain (`https://dl.alienware.eu.org`) primary distribution,
+//! with the GitHub Releases gateway (`https://dl.alienware.eu.org`) as the primary source,
 //! optional preferred CNAME mirror, GitHub Releases multi-source fallback, anti-downgrade /
 //! anti-rollback enforcement, and atomic cross-platform self-replacement (macOS `.app` & Windows `.exe`).
 

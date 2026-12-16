@@ -53,7 +53,8 @@ ZeroTwo/
 │   ├── zerotwo-control/   # enigo mouse/keyboard, Chinese clipboard input, windows, AX UI tree, KillSwitch
 │   ├── zerotwo-agent/     # Controlled-side QUIC server, auth, permissions, async shell, live datagram streamer
 │   ├── zerotwo-mcp/       # Official rmcp 3.12 stdio MCP Server + Local IPC Session Hub
-│   └── zerotwo-update/    # NIST FIPS 204 ML-DSA-65 post-quantum signed binary hot-updater (Cloudflare Pages + GitHub fallback)
+│   └── zerotwo-update/    # NIST FIPS 204 ML-DSA-65 signed binary hot-updater
+├── gateway/               # GitHub Releases download gateway (Cloudflare Pages advanced mode)
 └── apps/
     ├── zerotwo-daemon/    # Lightweight single-binary controlled-side Agent
     ├── zerotwo-cli/       # Controller CLI, MCP stdio server (`zerotwo-cli mcp`), Local IPC Hub
@@ -129,17 +130,18 @@ cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRIN
 
 ---
 
-## In-App Post-Quantum Hot Update (Cloudflare Pages `dl.alienware.eu.org` + NIST FIPS 204 ML-DSA-65)
+## In-App Hot Update (GitHub Releases gateway `dl.alienware.eu.org` + ML-DSA-65)
 
 ApusDesk ships built-in dual-platform binary hot-update (`ApusDesk.app` on macOS & portable / `%ProgramFiles%\ApusDesk\ApusDesk.exe` on Windows):
 
-- **Cardless Zero-Billing Mainland China Direct Pull**: Connects directly to `https://dl.alienware.eu.org` hosted on **Cloudflare Pages Free** (zero credit card required, unlimited static requests & bandwidth, zero overage billing risk; Windows `.zip` ~8.3 MB, macOS `.app.tar.gz` ~8.5 MB, macOS `.dmg` ~10 MB, and `latest.json` ~4 KB all stay well under Cloudflare Pages' 25 MiB per-file limit). Each release atomically overwrites the Cloudflare Pages deployment with only the latest version, while all historical builds remain archived on GitHub Releases with automatic multi-source failover (and optional user CNAME mirror in **画面与安全 → 软件热更新**).
+- **Downloads**: [dl.alienware.eu.org](https://dl.alienware.eu.org/) streams current and historical `/releases/v<version>/<filename>` downloads from [ApusDesk GitHub Releases](https://github.com/GeniusZeroTwo/ApusDesk/releases). Only approved filenames are accepted. The Pages Worker handles GitHub redirects, `HEAD`, and single byte ranges. Installers are stored on GitHub, so the Pages static file limit of 25 MiB does not apply. Downloads count toward Workers request quotas. The updater can fall back to GitHub directly.
+- **Publication**: The home page and byte-for-byte signed `/latest.json` remain static. `release.yml` calls `gateway.yml` after uploading the signed manifest. Changes to `gateway/` on `main` or a manual run of `gateway.yml` refresh the gateway from the latest public release without rebuilding the app. The workflow verifies the signature and tests all asset digests on a preview before switching production. For local routing tests run `node --test gateway/worker.test.mjs`.
 - **Post-Quantum Signature & Anti-Rollback Protection**: Both `latest.json` and per-platform packages (`.app.tar.gz` / `-windows-x64.zip`) are verified with **NIST FIPS 204 ML-DSA-65** lattice signatures (`fips204`) plus streaming SHA-256 and strict SemVer anti-downgrade / anti-rollback enforcement before atomic in-place replacement.
 
-### One-Time CI / Cloudflare Pages Setup (No Credit Card Required)
+### One-Time CI / Cloudflare Pages Setup
 
 1. **Create Cloudflare Pages Project & Bind Custom Domain `dl.alienware.eu.org`**:
-   - In Cloudflare Dashboard → **Workers & Pages → Create → Pages → Upload assets (Direct Upload)** *(do **not** choose "Connect to Git", otherwise routine `git push` commits would trigger empty Pages builds overwriting release binaries)*, create a Direct Upload Pages project named **`apusdesk-dl`** (or simply let the first `release.yml` workflow run auto-create `apusdesk-dl` via Wrangler), then open **Custom domains → Set up a custom domain** and bind **`dl.alienware.eu.org`**.
+   - In Cloudflare Dashboard → **Workers & Pages → Create → Pages → Upload assets (Direct Upload)**, create **`apusdesk-dl`**, then bind **`dl.alienware.eu.org`** under **Custom domains**. Allow the CI runner to access preview deployments.
 2. **Generate ML-DSA-65 Post-Quantum Signing Seed**:
    ```bash
    cargo run --release -p zerotwo-update --bin apusdesk-signer --no-default-features -- keygen
