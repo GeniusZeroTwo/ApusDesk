@@ -22,12 +22,29 @@ use zerotwo_proto::{
     ActionSource, ConnectionTicket, CoordSpace, DEFAULT_LAN_DISCOVERY_PORT, ImageFormat,
     KeyboardCommand, MouseButtonKind, MouseCommand, RpcRequest, RpcResponse, now_unix_ms,
 };
+use zerotwo_update::{
+    HotUpdateClient, UpdateClientConfig, default_update_config_dir, generate_pq_keypair,
+    normalize_https_base_url,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliKillSwitchAction {
     Status,
     Trip,
     Reset,
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateCommands {
+    /// Check Cloudflare Pages (`dl.alienware.eu.org`) / GitHub Releases for a newer PQ-signed ApusDesk release.
+    Check {
+        #[arg(long)]
+        mirror: Option<String>,
+        #[arg(long)]
+        pubkey: Option<String>,
+    },
+    /// Generate a fresh NIST FIPS 204 ML-DSA-65 post-quantum update signing keypair.
+    Keygen,
 }
 
 #[derive(Debug, Parser)]
@@ -190,6 +207,12 @@ enum Commands {
         action: CliKillSwitchAction,
         #[arg(long)]
         reason: Option<String>,
+    },
+
+    /// Check for post-quantum signed hot updates or generate an ML-DSA-65 release signing keypair.
+    Update {
+        #[command(subcommand)]
+        action: UpdateCommands,
     },
 }
 
@@ -382,6 +405,43 @@ async fn main() -> Result<()> {
                     "peers": peers,
                 }))?
             );
+            return Ok(());
+        }
+
+        Commands::Update { action } => {
+            match action {
+                UpdateCommands::Keygen => {
+                    let mat = generate_pq_keypair()?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "algorithm": "ml-dsa-65",
+                            "signing_seed_hex": &*mat.seed_hex,
+                            "public_key_b64": mat.public_key_b64,
+                            "public_key_fingerprint": mat.public_key_fingerprint,
+                        }))?
+                    );
+                }
+                UpdateCommands::Check { mirror, pubkey } => {
+                    let mut cfg = UpdateClientConfig::production(
+                        env!("CARGO_PKG_VERSION"),
+                        default_update_config_dir(),
+                    )?;
+                    if let Some(m) = mirror {
+                        if m.trim().is_empty() {
+                            cfg.custom_mirror_base_url = None;
+                        } else {
+                            cfg.custom_mirror_base_url = Some(normalize_https_base_url(&m)?);
+                        }
+                    }
+                    if let Some(pk) = pubkey {
+                        cfg.trusted_pubkey_b64 = pk;
+                    }
+                    let client = HotUpdateClient::new(cfg)?;
+                    let (report, _) = client.check_for_updates().await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+            }
             return Ok(());
         }
 
@@ -702,7 +762,11 @@ async fn run_oneshot_cli(backend: Arc<dyn RemoteBackend>, cmd: Commands) -> Resu
             }
         },
 
-        Commands::Mcp | Commands::Host | Commands::NetProbe { .. } | Commands::Discover { .. } => {
+        Commands::Mcp
+        | Commands::Host
+        | Commands::NetProbe { .. }
+        | Commands::Discover { .. }
+        | Commands::Update { .. } => {
             unreachable!()
         }
     }
@@ -768,5 +832,36 @@ mod tests {
         assert!(auto_dial.target.discover);
         assert_eq!(auto_dial.target.device.as_deref(), Some("mac-studio"));
         assert!(matches!(auto_dial.command, Commands::Info));
+    }
+
+    #[test]
+    fn update_cli_subcommands_parse_cleanly() {
+        let kg = Cli::try_parse_from(["zerotwo-cli", "update", "keygen"]).unwrap();
+        assert!(matches!(
+            kg.command,
+            Commands::Update {
+                action: UpdateCommands::Keygen
+            }
+        ));
+
+        let chk = Cli::try_parse_from([
+            "zerotwo-cli",
+            "update",
+            "check",
+            "--mirror",
+            "https://dl.alienware.eu.org",
+            "--pubkey",
+            "pk_b64",
+        ])
+        .unwrap();
+        match chk.command {
+            Commands::Update {
+                action: UpdateCommands::Check { mirror, pubkey },
+            } => {
+                assert_eq!(mirror.as_deref(), Some("https://dl.alienware.eu.org"));
+                assert_eq!(pubkey.as_deref(), Some("pk_b64"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

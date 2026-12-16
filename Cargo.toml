@@ -7,13 +7,14 @@ members = [
     "crates/zerotwo-control",
     "crates/zerotwo-agent",
     "crates/zerotwo-mcp",
+    "crates/zerotwo-update",
     "apps/zerotwo-daemon",
     "apps/zerotwo-cli",
     "apps/controller-gui",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 
@@ -25,6 +26,7 @@ zerotwo-capture = { path = "crates/zerotwo-capture" }
 zerotwo-control = { path = "crates/zerotwo-control" }
 zerotwo-agent = { path = "crates/zerotwo-agent" }
 zerotwo-mcp = { path = "crates/zerotwo-mcp" }
+zerotwo-update = { path = "crates/zerotwo-update" }
 
 # Async runtime & utilities
 tokio = { version = "1.44", features = ["full"] }

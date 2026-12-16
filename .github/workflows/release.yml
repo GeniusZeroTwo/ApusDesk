@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish artifacts to GitHub Release v0.7.0"
+        description: "Publish artifacts to GitHub Release & deploy Cloudflare Pages (dl.alienware.eu.org)"
         required: false
         default: true
         type: boolean
@@ -23,9 +23,33 @@ jobs:
     name: Build macOS (Apple Silicon arm64)
     runs-on: macos-latest
     timeout-minutes: 15
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate workspace version & resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(grep -m1 '^version = "' Cargo.toml | cut -d'"' -f2)"
+          if [[ -z "${CARGO_VER}" ]]; then
+            echo "::error::Failed reading workspace version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="v${CARGO_VER}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "::error::Git tag (${GITHUB_REF_NAME}) does not match Cargo.toml workspace version (${EXPECTED_TAG}); aborting to prevent hot-update version mismatch loop."
+              exit 1
+            fi
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            RELEASE_TAG="v${CARGO_VER}"
+          fi
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=${RELEASE_TAG}"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -33,7 +57,33 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build & package unified macOS ApusDesk.app (.dmg)
+      - name: Resolve ML-DSA-65 Post-Quantum update public key
+        env:
+          SIGNING_KEY: ${{ secrets.APUSDESK_UPDATE_SIGNING_KEY }}
+          EXPLICIT_PUBKEY: ${{ vars.APUSDESK_UPDATE_PQ_PUBKEY }}
+        run: |
+          set -euo pipefail
+          TRIMMED_EXPLICIT="$(printf '%s' "${EXPLICIT_PUBKEY}" | tr -d '[:space:]')"
+          if [[ -n "${SIGNING_KEY}" ]]; then
+            DERIVED_PUBKEY="$(APUSDESK_UPDATE_SIGNING_KEY="${SIGNING_KEY}" cargo run --quiet --release -p zerotwo-update --bin apusdesk-signer --no-default-features -- pubkey --check-embedded | tr -d '[:space:]')"
+            if [[ -z "${DERIVED_PUBKEY}" ]]; then
+              echo "::error::Failed deriving ML-DSA-65 public key from APUSDESK_UPDATE_SIGNING_KEY."
+              exit 1
+            fi
+            if [[ -n "${TRIMMED_EXPLICIT}" && "${TRIMMED_EXPLICIT}" != "${DERIVED_PUBKEY}" ]]; then
+              echo "::error::vars.APUSDESK_UPDATE_PQ_PUBKEY does not match secrets.APUSDESK_UPDATE_SIGNING_KEY!"
+              exit 1
+            fi
+            echo "APUSDESK_UPDATE_PQ_PUBKEY=${DERIVED_PUBKEY}" >> "$GITHUB_ENV"
+            echo "Derived & verified ML-DSA-65 public key from APUSDESK_UPDATE_SIGNING_KEY."
+          elif [[ -n "${TRIMMED_EXPLICIT}" ]]; then
+            echo "APUSDESK_UPDATE_PQ_PUBKEY=${TRIMMED_EXPLICIT}" >> "$GITHUB_ENV"
+            echo "Using APUSDESK_UPDATE_PQ_PUBKEY from repository variables."
+          else
+            echo "::notice::APUSDESK_UPDATE_SIGNING_KEY not configured; falling back to BUILTIN_UPDATE_PQ_PUBKEY_B64."
+          fi
+
+      - name: Build & package unified macOS ApusDesk.app (.dmg + .app.tar.gz)
         run: |
           chmod +x scripts/package-macos.sh
           ./scripts/package-macos.sh
@@ -45,13 +95,38 @@ jobs:
           if-no-files-found: error
           path: |
             release/ApusDesk-*-macos-*.dmg
+            release/ApusDesk-*-macos-*.app.tar.gz
 
   build-windows:
     name: Build Windows (x64 MSVC)
     runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate workspace version & resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $CargoToml = Get-Content "Cargo.toml" -Raw
+          if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed reading workspace version from Cargo.toml"
+          }
+          $CargoVer = $Matches[1]
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ExpectedTag = "v$CargoVer"
+            if ($env:GITHUB_REF_NAME -ne $ExpectedTag) {
+              throw "Git tag ($($env:GITHUB_REF_NAME)) does not match Cargo.toml workspace version ($ExpectedTag); aborting to prevent hot-update version mismatch loop."
+            }
+            $ReleaseTag = $env:GITHUB_REF_NAME
+          } else {
+            $ReleaseTag = "v$CargoVer"
+          }
+          "release_tag=$ReleaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved release_tag=$ReleaseTag"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -61,11 +136,42 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Run protocol, networking, capture & control unit tests on Windows
-        run: cargo test -p zerotwo-proto -p zerotwo-net -p zerotwo-capture -p zerotwo-control
+      - name: Lint post-quantum updater on Windows MSVC (-D warnings)
+        run: cargo clippy -p zerotwo-update --all-targets -- -D warnings
+
+      - name: Run protocol, networking, capture, control & post-quantum updater unit tests on Windows
+        run: cargo test -p zerotwo-proto -p zerotwo-net -p zerotwo-capture -p zerotwo-control -p zerotwo-update
 
       - name: Check Windows host security context
         run: cargo test -p zerotwo-agent --lib windows_host::tests
+
+      - name: Resolve ML-DSA-65 Post-Quantum update public key
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.APUSDESK_UPDATE_SIGNING_KEY }}
+          EXPLICIT_PUBKEY: ${{ vars.APUSDESK_UPDATE_PQ_PUBKEY }}
+        run: |
+          $explicit = if ($null -ne $env:EXPLICIT_PUBKEY) { ($env:EXPLICIT_PUBKEY -replace '\s+', '') } else { "" }
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            $env:APUSDESK_UPDATE_SIGNING_KEY = $env:SIGNING_KEY
+            $rawOut = cargo run --quiet --release -p zerotwo-update --bin apusdesk-signer --no-default-features -- pubkey --check-embedded
+            $exitCode = $LASTEXITCODE
+            Remove-Item Env:\APUSDESK_UPDATE_SIGNING_KEY -ErrorAction SilentlyContinue
+            $derived = (($rawOut | Select-Object -Last 1) -as [string]) -replace '\s+', ''
+            if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($derived)) {
+              throw "Failed deriving ML-DSA-65 public key from APUSDESK_UPDATE_SIGNING_KEY"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($explicit) -and $explicit -ne $derived) {
+              throw "vars.APUSDESK_UPDATE_PQ_PUBKEY does not match secrets.APUSDESK_UPDATE_SIGNING_KEY!"
+            }
+            "APUSDESK_UPDATE_PQ_PUBKEY=$derived" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Derived & verified ML-DSA-65 public key from APUSDESK_UPDATE_SIGNING_KEY."
+          } elseif (-not [string]::IsNullOrWhiteSpace($explicit)) {
+            "APUSDESK_UPDATE_PQ_PUBKEY=$explicit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using APUSDESK_UPDATE_PQ_PUBKEY from repository variables."
+          } else {
+            Write-Host "::notice::APUSDESK_UPDATE_SIGNING_KEY not configured; falling back to BUILTIN_UPDATE_PQ_PUBKEY_B64."
+          }
 
       - name: Build & package unified Windows ApusDesk.exe
         shell: pwsh
@@ -85,6 +191,7 @@ jobs:
     needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
@@ -95,8 +202,8 @@ jobs:
       - name: Create or update GitHub Release with Windows binaries
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.7.0' }}
-          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.7.0' }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
+          tag_name: ${{ needs.build-windows.outputs.release_tag }}
+          name: "ApusDesk ${{ needs.build-windows.outputs.release_tag }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
           generate_release_notes: true
           files: |
             dist-artifacts/ApusDesk.exe
@@ -107,6 +214,7 @@ jobs:
     needs: [build-macos, publish-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -114,10 +222,335 @@ jobs:
           name: ApusDesk-macos-arm64
           path: dist-artifacts
 
-      - name: Attach macOS DMG to GitHub Release
+      - name: Attach macOS DMG & hot-update bundle to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.7.0' }}
-          name: "ApusDesk ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.7.0' }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
+          tag_name: ${{ needs.build-macos.outputs.release_tag }}
+          name: "ApusDesk ${{ needs.build-macos.outputs.release_tag }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
           files: |
             dist-artifacts/ApusDesk-*-macos-*.dmg
+            dist-artifacts/ApusDesk-*-macos-*.app.tar.gz
+
+  deploy-pages-hot-update:
+    name: Sign latest.json (ML-DSA-65) & Deploy Cloudflare Pages
+    needs: [build-macos, build-windows, publish-windows, publish-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js for Cloudflare Wrangler
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download macOS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ApusDesk-macos-arm64
+          path: dist-pages/macos
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ApusDesk-windows-x64
+          path: dist-pages/windows
+
+      - name: Generate & verify ML-DSA-65 Post-Quantum signed latest.json
+        env:
+          APUSDESK_UPDATE_SIGNING_KEY: ${{ secrets.APUSDESK_UPDATE_SIGNING_KEY }}
+          EXPLICIT_PUBKEY: ${{ vars.APUSDESK_UPDATE_PQ_PUBKEY }}
+          UPDATE_PUBLIC_BASE_URL: ${{ vars.UPDATE_PUBLIC_BASE_URL || vars.CF_PAGES_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://dl.alienware.eu.org' }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.release_tag }}
+          RELEASE_NOTES: ${{ vars.APUSDESK_RELEASE_NOTES || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APUSDESK_UPDATE_SIGNING_KEY}" ]]; then
+            echo "::warning::Secret APUSDESK_UPDATE_SIGNING_KEY is not set; skipping ML-DSA-65 latest.json signing. Generate one with: cargo run -p zerotwo-update --bin apusdesk-signer --no-default-features -- keygen"
+            echo "LATEST_JSON_READY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          shopt -s nullglob
+          MAC_TARS=(dist-pages/macos/ApusDesk-*-macos-arm64.app.tar.gz)
+          WIN_ZIPS=(dist-pages/windows/ApusDesk-*-windows-x64.zip)
+          if [[ ${#MAC_TARS[@]} -ne 1 || ${#WIN_ZIPS[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 macOS .app.tar.gz and 1 Windows .zip artifact."
+            exit 1
+          fi
+          MAC_TAR="${MAC_TARS[0]}"
+          WIN_ZIP="${WIN_ZIPS[0]}"
+
+          NOTES_TEXT="${RELEASE_NOTES}"
+          if [[ -z "${NOTES_TEXT}" ]]; then
+            NOTES_TEXT="ApusDesk ${RELEASE_TAG} 双端热更新发布（国内 Cloudflare Pages 免绑卡直连 + NIST FIPS 204 ML-DSA-65 后量子签名校验）"
+          fi
+
+          cargo build --release -p zerotwo-update --bin apusdesk-signer --no-default-features
+          SIGNER="./target/release/apusdesk-signer"
+
+          "$SIGNER" sign-manifest \
+            --version "${RELEASE_TAG}" \
+            --release-tag "${RELEASE_TAG}" \
+            --base-url "${UPDATE_PUBLIC_BASE_URL}" \
+            --github-repo "${GITHUB_REPOSITORY}" \
+            --cf-pages-25mib-fallback \
+            --notes "${NOTES_TEXT}" \
+            --macos-arm64 "${MAC_TAR}" \
+            --windows-x64 "${WIN_ZIP}" \
+            --output dist-pages/latest.json
+
+          DERIVED_PUBKEY="$("$SIGNER" pubkey --check-embedded | tr -d '[:space:]')"
+          VERIFY_PUBKEY="$(printf '%s' "${EXPLICIT_PUBKEY}" | tr -d '[:space:]')"
+          if [[ -n "${VERIFY_PUBKEY}" && "${VERIFY_PUBKEY}" != "${DERIVED_PUBKEY}" ]]; then
+            echo "::error::vars.APUSDESK_UPDATE_PQ_PUBKEY does not match secrets.APUSDESK_UPDATE_SIGNING_KEY!"
+            exit 1
+          fi
+          if [[ -z "${VERIFY_PUBKEY}" ]]; then
+            VERIFY_PUBKEY="${DERIVED_PUBKEY}"
+          fi
+
+          "$SIGNER" verify \
+            --manifest dist-pages/latest.json \
+            --pubkey "${VERIFY_PUBKEY}" \
+            --macos-arm64 "${MAC_TAR}" \
+            --windows-x64 "${WIN_ZIP}"
+
+          echo "LATEST_JSON_READY=true" >> "$GITHUB_ENV"
+
+      - name: Attach latest.json manifest to GitHub Release (fallback source)
+        if: env.LATEST_JSON_READY == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-macos.outputs.release_tag }}
+          files: |
+            dist-pages/latest.json
+
+      - name: Overwrite-deploy latest.json & dual-platform packages to Cloudflare Pages (dl.alienware.eu.org)
+        env:
+          RAW_CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+          RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || secrets.CF_ACCOUNT_ID || secrets.R2_ACCOUNT_ID }}
+          CF_PAGES_PROJECT_NAME: ${{ vars.CF_PAGES_PROJECT_NAME || secrets.CF_PAGES_PROJECT_NAME || 'apusdesk-dl' }}
+          UPDATE_PUBLIC_BASE_URL: ${{ vars.UPDATE_PUBLIC_BASE_URL || vars.CF_PAGES_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://dl.alienware.eu.org' }}
+          RELEASE_TAG: ${{ needs.build-macos.outputs.release_tag }}
+          CI: "true"
+          WRANGLER_HIDE_BANNER: "true"
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          set -euo pipefail
+          CLEAN_TOKEN="$(printf '%s' "${RAW_CF_API_TOKEN}" | tr -d '[:space:]')"
+          RAW_ACC="$(printf '%s' "${RAW_CF_ACCOUNT_ID}" | tr -d '[:space:]')"
+          if [[ -z "${CLEAN_TOKEN}" || -z "${RAW_ACC}" ]]; then
+            echo "::warning::Cloudflare Pages secrets (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID) are not configured; skipping Cloudflare Pages deployment."
+            exit 0
+          fi
+
+          if [[ "${RAW_ACC}" =~ ([a-fA-F0-9]{32}) ]]; then
+            CLEAN_ACCOUNT_ID="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+          else
+            echo "::error::Invalid CLOUDFLARE_ACCOUNT_ID format (expected 32-character hex Cloudflare Account ID)."
+            exit 1
+          fi
+
+          CLEAN_PROJECT="$(printf '%s' "${CF_PAGES_PROJECT_NAME}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "${CLEAN_PROJECT}" || ! "${CLEAN_PROJECT}" =~ ^[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?$ ]]; then
+            echo "::error::Invalid CF_PAGES_PROJECT_NAME '${CLEAN_PROJECT}' (must be lowercase alphanumeric and hyphens, e.g. 'apusdesk-dl')."
+            exit 1
+          fi
+
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_TAG '${RELEASE_TAG}'."
+            exit 1
+          fi
+
+          SITE_PARENT="$(mktemp -d)"
+          TMP_JSON="$(mktemp)"
+          trap 'rm -rf "${SITE_PARENT}" "${TMP_JSON}"' EXIT
+
+          SITE_DIR="${SITE_PARENT}/site"
+          REL_DIR="${SITE_DIR}/releases/${RELEASE_TAG}"
+          mkdir -p "${REL_DIR}"
+
+          # Cloudflare Pages Free imposes a strict 25 MiB (26,214,400 bytes) per-file limit.
+          # Only stage the latest release's compressed archives + latest.json (historical builds stay on GitHub Releases).
+          MAX_CF_PAGES_FILE_BYTES=$((25 * 1024 * 1024))
+          shopt -s nullglob
+
+          REQUIRED_PACKAGES=(
+            dist-pages/macos/ApusDesk-*-macos-*.app.tar.gz
+            dist-pages/windows/ApusDesk-*-windows-x64.zip
+          )
+          if [[ ${#REQUIRED_PACKAGES[@]} -lt 2 ]]; then
+            echo "::error::Missing required macOS (.app.tar.gz) or Windows (.zip) hot-update archives."
+            exit 1
+          fi
+
+          for pkg in "${REQUIRED_PACKAGES[@]}"; do
+            fsize="$(wc -c < "$pkg" | tr -d '[:space:]')"
+            fname="$(basename "$pkg")"
+            if (( fsize <= MAX_CF_PAGES_FILE_BYTES )); then
+              cp "$pkg" "${REL_DIR}/${fname}"
+              echo "Staged hot-update package: releases/${RELEASE_TAG}/${fname} (${fsize} bytes)"
+            else
+              echo "::warning::Hot-update archive ${fname} is ${fsize} bytes (> 25 MiB Cloudflare Pages Free single-file limit); skipping Pages file upload for ${fname} while still deploying latest.json so clients auto-route ${fname} via GitHub Releases."
+            fi
+          done
+
+          for dmg in dist-pages/macos/ApusDesk-*-macos-*.dmg; do
+            fsize="$(wc -c < "$dmg" | tr -d '[:space:]')"
+            fname="$(basename "$dmg")"
+            if (( fsize <= MAX_CF_PAGES_FILE_BYTES )); then
+              cp "$dmg" "${REL_DIR}/${fname}"
+              echo "Staged macOS DMG installer: releases/${RELEASE_TAG}/${fname} (${fsize} bytes)"
+            else
+              echo "::warning::Skipping ${fname} (${fsize} bytes > 25 MiB Cloudflare Pages limit); DMG remains downloadable from GitHub Releases."
+            fi
+          done
+
+          if [[ "${LATEST_JSON_READY:-false}" == "true" && -f dist-pages/latest.json ]]; then
+            fsize="$(wc -c < dist-pages/latest.json | tr -d '[:space:]')"
+            if (( fsize > MAX_CF_PAGES_FILE_BYTES )); then
+              echo "::error::latest.json exceeds 25 MiB limit (${fsize} bytes)."
+              exit 1
+            fi
+            cp dist-pages/latest.json "${SITE_DIR}/latest.json"
+            echo "Staged ML-DSA-65 signed manifest: latest.json (${fsize} bytes)"
+          else
+            echo "::warning::LATEST_JSON_READY is not true; deploying binary archives without latest.json."
+          fi
+
+          # Custom response headers: force binary MIME type on archives & prevent edge/proxy re-compression (`no-transform`)
+          # so `.app.tar.gz` / `.zip` byte lengths and SHA-256 digests stay exact across all edges and browsers.
+          cat > "${SITE_DIR}/_headers" <<'EOF'
+          /latest.json
+            Content-Type: application/json; charset=utf-8
+            Cache-Control: public, max-age=60, must-revalidate, no-transform
+            X-Content-Type-Options: nosniff
+
+          /releases/*
+            Content-Type: application/octet-stream
+            Cache-Control: public, max-age=3600, no-transform
+            X-Content-Type-Options: nosniff
+          EOF
+
+          # Root 404.html disables Cloudflare Pages automatic SPA (200 OK -> index.html) fallback,
+          # ensuring requests for overwritten historical releases return real HTTP 404 for instant GitHub Release failover.
+          cat > "${SITE_DIR}/404.html" <<'EOF'
+          <!doctype html>
+          <html lang="zh-CN">
+          <head><meta charset="utf-8"><title>404 Not Found · ApusDesk Mirror</title></head>
+          <body style="font-family:system-ui,-apple-system,sans-serif;max-width:640px;margin:48px auto;padding:0 20px;color:#e5e7eb;background:#0b0f17">
+            <h1 style="font-size:1.25rem">404 Not Found</h1>
+            <p style="color:#9ca3af">This Cloudflare Pages mirror hosts only the latest ApusDesk release. Historical packages are archived on GitHub Releases.</p>
+          </body>
+          </html>
+          EOF
+
+          SAFE_GH_REPO="${GITHUB_REPOSITORY:-GeniusZeroTwo/ApusDesk}"
+          if [[ ! "${SAFE_GH_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            SAFE_GH_REPO="GeniusZeroTwo/ApusDesk"
+          fi
+
+          ASSET_LINKS=""
+          for staged in "${REL_DIR}"/*; do
+            [[ -f "$staged" ]] || continue
+            sname="$(basename "$staged")"
+            sbytes="$(wc -c < "$staged" | tr -d '[:space:]')"
+            smb="$(awk -v b="$sbytes" 'BEGIN { printf "%.1f MB", b / 1048576.0 }')"
+            ASSET_LINKS="${ASSET_LINKS}    <li><a style=\"color:#60a5fa\" href=\"/releases/${RELEASE_TAG}/${sname}\">${sname}</a> <span style=\"color:#9ca3af\">(${smb})</span></li>"$'\n'
+          done
+          if [[ -z "${ASSET_LINKS}" ]]; then
+            ASSET_LINKS="    <li style=\"color:#9ca3af\">Binary archives (&gt; 25 MiB) are served directly via GitHub Releases below.</li>"$'\n'
+          fi
+
+          MANIFEST_ITEM=""
+          if [[ -f "${SITE_DIR}/latest.json" ]]; then
+            MANIFEST_ITEM="    <li>Manifest: <a style=\"color:#60a5fa\" href=\"/latest.json\">/latest.json</a></li>"$'\n'
+          fi
+
+          cat > "${SITE_DIR}/index.html" <<EOF
+          <!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <title>ApusDesk ${RELEASE_TAG} · Official Mirror</title>
+          </head>
+          <body style="font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:48px auto;padding:0 20px;line-height:1.65;color:#e5e7eb;background:#0b0f17">
+            <h1 style="font-size:1.35rem;margin-bottom:0.25rem">ApusDesk ${RELEASE_TAG} Direct Mirror</h1>
+            <p style="color:#9ca3af;margin-top:0">Cloudflare Pages Cardless Static Mirror · NIST FIPS 204 ML-DSA-65 Post-Quantum Signed</p>
+            <ul>
+          ${ASSET_LINKS}${MANIFEST_ITEM}    <li>Historical Releases &amp; Fallback: <a style="color:#60a5fa" href="https://github.com/${SAFE_GH_REPO}/releases">github.com/${SAFE_GH_REPO}/releases</a></li>
+            </ul>
+          </body>
+          </html>
+          EOF
+
+          export CLOUDFLARE_API_TOKEN="${CLEAN_TOKEN}"
+          export CLOUDFLARE_ACCOUNT_ID="${CLEAN_ACCOUNT_ID}"
+          unset RAW_CF_API_TOKEN RAW_CF_ACCOUNT_ID
+
+          # Query project's configured production_branch (or auto-create Direct Upload project if 404)
+          # so detached-HEAD tag builds (`refs/tags/v*`) always deploy to Production (`dl.alienware.eu.org`) instead of Preview.
+          API_BASE="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
+          API_BASE="${API_BASE%/}"
+          API_URL="${API_BASE}/accounts/${CLEAN_ACCOUNT_ID}/pages/projects/${CLEAN_PROJECT}"
+          if ! HTTP_CODE="$(curl -sS --connect-timeout 10 --max-time 30 -o "${TMP_JSON}" -w '%{http_code}' \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            "${API_URL}")"; then
+            HTTP_CODE="000"
+          fi
+
+          PROD_BRANCH="main"
+          if [[ "${HTTP_CODE}" == "200" ]]; then
+            DETECTED_BRANCH="$(jq -r '.result.production_branch // .result.source.config.production_branch // empty' "${TMP_JSON}" 2>/dev/null || true)"
+            if [[ -n "${DETECTED_BRANCH}" && "${DETECTED_BRANCH}" != "null" && "${DETECTED_BRANCH}" =~ ^[A-Za-z0-9._/-]{1,64}$ && "${DETECTED_BRANCH}" != -* ]]; then
+              PROD_BRANCH="${DETECTED_BRANCH}"
+            fi
+            SOURCE_TYPE="$(jq -r '.result.source.type // empty' "${TMP_JSON}" 2>/dev/null || true)"
+            if [[ -n "${SOURCE_TYPE}" && "${SOURCE_TYPE}" != "null" ]]; then
+              echo "::warning::Cloudflare Pages project '${CLEAN_PROJECT}' is connected to Git (${SOURCE_TYPE}) instead of Direct Upload. Pushes to '${PROD_BRANCH}' may trigger Cloudflare Git builds that overwrite release binaries; recreate '${CLEAN_PROJECT}' via 'Upload assets (Direct Upload)' or let Wrangler auto-create it."
+            fi
+            echo "Detected Cloudflare Pages project '${CLEAN_PROJECT}' (production_branch=${PROD_BRANCH})."
+          elif [[ "${HTTP_CODE}" == "404" ]]; then
+            echo "Cloudflare Pages project '${CLEAN_PROJECT}' not found; creating Direct Upload project (production_branch=main)..."
+            CREATE_PAYLOAD="$(jq -nc --arg name "${CLEAN_PROJECT}" '{name: $name, production_branch: "main"}')"
+            if ! CREATE_CODE="$(curl -sS --connect-timeout 10 --max-time 30 -o "${TMP_JSON}" -w '%{http_code}' \
+              -X POST \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "${CREATE_PAYLOAD}" \
+              "${API_BASE}/accounts/${CLEAN_ACCOUNT_ID}/pages/projects")"; then
+              CREATE_CODE="000"
+            fi
+            if [[ "${CREATE_CODE}" != "200" && "${CREATE_CODE}" != "201" ]]; then
+              CF_ERR_MSG="$(jq -r '.errors[0].message // empty' "${TMP_JSON}" 2>/dev/null || true)"
+              echo "::error::Failed creating Cloudflare Pages Direct Upload project '${CLEAN_PROJECT}' (HTTP ${CREATE_CODE}${CF_ERR_MSG:+: ${CF_ERR_MSG}})."
+              exit 1
+            fi
+            PROD_BRANCH="main"
+            echo "Created Cloudflare Pages Direct Upload project '${CLEAN_PROJECT}' (production_branch=main)."
+          else
+            CF_ERR_MSG="$(jq -r '.errors[0].message // empty' "${TMP_JSON}" 2>/dev/null || true)"
+            echo "::warning::Cloudflare Pages project lookup returned HTTP ${HTTP_CODE}${CF_ERR_MSG:+ (${CF_ERR_MSG})}; deploying with default branch '${PROD_BRANCH}'."
+          fi
+
+          (
+            cd "${SITE_PARENT}"
+            npx --yes wrangler@4 pages deploy site \
+              --project-name="${CLEAN_PROJECT}" \
+              --branch="${PROD_BRANCH}" \
+              --commit-hash="${GITHUB_SHA}" \
+              --commit-message="Release ${RELEASE_TAG}" \
+              --commit-dirty=true
+          )
+          echo "✓ Cloudflare Pages atomic overwrite deploy complete: ${UPDATE_PUBLIC_BASE_URL}"

@@ -37,7 +37,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <div id="app-version-label" class="nav-version-tag">v0.8.0</div>
+        <button type="button" id="app-version-label" class="nav-version-tag" title="点击检查软件热更新">v0.8.1</button>
       </div>
     </nav>
 
@@ -431,6 +431,69 @@
             <div class="hero-foot-btns">
               <button type="button" id="test-mesh-broker-btn" class="icon-btn">测速延迟</button>
               <button type="button" id="save-mesh-settings-btn" class="btn-outline">保存并应用信令配置</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="update-settings-card" class="settings-card">
+          <div class="card-head compact">
+            <div>
+              <h2>软件热更新（国内免绑卡 Pages 直连 · ML-DSA-65 后量子签名校验）</h2>
+              <p class="card-sub">默认通过 dl.alienware.eu.org (Cloudflare Pages 静态托管 · 免绑卡零扣费风险) 三网直连拉取，自动回退 GitHub Releases；所有更新包均强制核验 NIST FIPS 204 ML-DSA-65 后量子公钥签名与防降级策略。</p>
+            </div>
+            <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · dl.alienware.eu.org</span>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div id="update-version-headline" class="form-title">当前版本 v0.8.1</div>
+              <div id="update-status-desc" class="form-desc">点击右侧「检查更新」拉取最新后量子签名版本清单</div>
+            </div>
+            <div class="hero-foot-btns">
+              <button type="button" id="check-update-btn" class="icon-btn">检查更新</button>
+              <button type="button" id="install-update-btn" class="btn-connect btn-sm hidden">立即热更新并重启</button>
+            </div>
+          </div>
+
+          <div id="update-progress-wrap" class="update-progress-wrap hidden">
+            <div class="update-progress-track">
+              <div id="update-progress-fill" class="update-progress-fill" style="width: 0%;"></div>
+            </div>
+            <div id="update-progress-text" class="update-progress-text">准备下载更新...</div>
+          </div>
+
+          <pre id="update-notes-box" class="update-notes-box hidden"></pre>
+
+          <div class="form-row">
+            <div>
+              <div class="form-title">启动时自动检查新版本</div>
+              <div class="form-desc">仅静默拉取并校验版本清单提示新版本，不会在未经确认的情况下自动重启程序</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="update-autocheck-check" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label class="form-title" for="update-mirror-input">优选下载域名 / CNAME 镜像源（可选）</label>
+              <div class="form-desc">留空默认直连 https://dl.alienware.eu.org；也可填写自有 Cloudflare Pages 优选 CNAME 镜像域名（必须 https://）进一步跑满带宽</div>
+            </div>
+            <div class="mesh-inline-input-wrap">
+              <input
+                id="update-mirror-input"
+                type="text"
+                placeholder="https://dl.alienware.eu.org（留空使用默认源）"
+                autocomplete="off"
+              />
+            </div>
+          </div>
+
+          <div class="mesh-actions-foot">
+            <span id="update-feedback-msg" class="foot-tip">主源 dl.alienware.eu.org（Cloudflare Pages 免绑卡不限流直连）+ GitHub Releases 自动多源兜底</span>
+            <div class="hero-foot-btns">
+              <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
             </div>
           </div>
         </section>

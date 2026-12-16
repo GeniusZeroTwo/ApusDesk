@@ -12,6 +12,7 @@ path = "src/main.rs"
 zerotwo-proto.workspace = true
 zerotwo-net.workspace = true
 zerotwo-mcp.workspace = true
+zerotwo-update.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

@@ -17,6 +17,7 @@ zerotwo-net.workspace = true
 zerotwo-control.workspace = true
 zerotwo-agent.workspace = true
 zerotwo-mcp.workspace = true
+zerotwo-update.workspace = true
 tauri.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

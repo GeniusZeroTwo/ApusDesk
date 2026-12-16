@@ -6,7 +6,10 @@ export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:$PATH
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.8.0"
+VERSION="$(grep -m1 '^version = "' "$ROOT_DIR/Cargo.toml" | cut -d'"' -f2 || true)"
+if [[ -z "$VERSION" ]]; then
+  VERSION="0.8.1"
+fi
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "arm64" ]]; then
   ARCH_LABEL="arm64"
@@ -14,7 +17,7 @@ else
   ARCH_LABEL="x64"
 fi
 
-echo "==> [1/4] Building unified all-in-one ApusDesk release binary..."
+echo "==> [1/5] Building unified all-in-one ApusDesk release binary..."
 cargo build --release -p zerotwo-controller-gui
 
 RELEASE_ROOT="$ROOT_DIR/release"
@@ -25,7 +28,7 @@ ICONSET_DIR="$RELEASE_ROOT/.AppIcon.iconset"
 rm -rf "$STAGE_DIR" "$DMG_STAGE" "$ICONSET_DIR"
 mkdir -p "$STAGE_DIR" "$DMG_STAGE" "$ICONSET_DIR"
 
-echo "==> [2/4] Generating Retina AppIcon.icns..."
+echo "==> [2/5] Generating Retina AppIcon.icns..."
 SRC_ICON="$ROOT_DIR/apps/controller-gui/icons/icon-macos.png"
 if [[ ! -f "$SRC_ICON" ]]; then
   SRC_ICON="$ROOT_DIR/apps/controller-gui/icons/icon.png"
@@ -39,7 +42,7 @@ ICNS_PATH="$RELEASE_ROOT/.AppIcon.icns"
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
 rm -rf "$ICONSET_DIR"
 
-echo "==> [3/4] Assembling & signing single unified ApusDesk.app bundle..."
+echo "==> [3/5] Assembling & signing single unified ApusDesk.app bundle..."
 APP_DIR="$STAGE_DIR/ApusDesk.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
@@ -83,7 +86,12 @@ EOF
 xattr -cr "$APP_DIR"
 codesign --force --deep --sign - "$APP_DIR"
 
-echo "==> [4/4] Packaging clean single-app DMG..."
+echo "==> [4/5] Packaging macOS hot-update archive (.app.tar.gz)..."
+TAR_OUT="$RELEASE_ROOT/ApusDesk-${VERSION}-macos-${ARCH_LABEL}.app.tar.gz"
+rm -f "$TAR_OUT"
+COPYFILE_DISABLE=1 tar -czf "$TAR_OUT" -C "$STAGE_DIR" ApusDesk.app
+
+echo "==> [5/5] Packaging clean single-app DMG..."
 cp -R "$APP_DIR" "$DMG_STAGE/ApusDesk.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 
@@ -96,4 +104,4 @@ hdiutil create -volname "ApusDesk ${VERSION}" \
 rm -rf "$DMG_STAGE"
 
 echo "==> macOS unified packaging complete:"
-ls -lh "$DMG_OUT"
+ls -lh "$DMG_OUT" "$TAR_OUT"

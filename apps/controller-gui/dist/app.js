@@ -4382,10 +4382,35 @@
     }
   });
 
+  let currentAppVersion = "0.8.1";
+  let latestUpdateReport = null;
+  let lastSavedCustomMirror = "";
+  let updateChecking = false;
+  let updateInstalling = false;
+
+  function renderVersionTagBadge() {
+    const tag = el("app-version-label");
+    if (!tag) return;
+    if (latestUpdateReport && latestUpdateReport.update_available) {
+      tag.textContent = `v${currentAppVersion} · 新版 v${latestUpdateReport.latest_version} ↑`;
+      tag.classList.add("has-update");
+      tag.title = `发现新版本 v${latestUpdateReport.latest_version}，点击前往一键热更新`;
+    } else {
+      tag.textContent = `v${currentAppVersion}`;
+      tag.classList.remove("has-update");
+      tag.title = "点击检查软件热更新";
+    }
+  }
+
   invoke("get_app_version")
     .then((ver) => {
-      if (ver && el("app-version-label")) {
-        el("app-version-label").textContent = `v${ver}`;
+      if (ver) {
+        currentAppVersion = String(ver);
+        renderVersionTagBadge();
+        const headline = el("update-version-headline");
+        if (headline && !latestUpdateReport) {
+          headline.textContent = `当前版本 v${currentAppVersion}`;
+        }
       }
     })
     .catch(() => {});
@@ -4587,7 +4612,298 @@
     });
   });
 
+  // ==================== 软件二进制热更新 (Cloudflare Pages 免绑卡直连 + ML-DSA-65 后量子签名) ====================
+  function hostFromBaseUrl(url) {
+    return String(url || "https://dl.alienware.eu.org")
+      .replace(/^https?:\/\//i, "")
+      .split("/")[0] || "dl.alienware.eu.org";
+  }
+
+  function setUpdateFeedback(text, tone = "muted") {
+    const msg = el("update-feedback-msg");
+    if (!msg) return;
+    msg.textContent = text;
+    msg.style.color =
+      tone === "ok"
+        ? "var(--ok)"
+        : tone === "err"
+          ? "var(--danger)"
+          : "var(--muted)";
+  }
+
+  function resetPendingUpdateUi(cfg) {
+    latestUpdateReport = null;
+    renderVersionTagBadge();
+    el("install-update-btn")?.classList.add("hidden");
+    el("update-notes-box")?.classList.add("hidden");
+    el("update-progress-wrap")?.classList.add("hidden");
+    const desc = el("update-status-desc");
+    if (desc) {
+      desc.textContent =
+        cfg && !cfg.pq_pubkey_configured
+          ? "当前本地构建未注入 APUSDESK_UPDATE_PQ_PUBKEY（正式发版流水线将自动内嵌 ML-DSA-65 后量子公钥）"
+          : "点击右侧「检查更新」拉取最新后量子签名版本清单";
+    }
+  }
+
+  function renderUpdateSettingsUi(cfg) {
+    if (!cfg) return;
+    if (cfg.current_version) {
+      currentAppVersion = cfg.current_version;
+      renderVersionTagBadge();
+    }
+    lastSavedCustomMirror = cfg.custom_mirror_base_url || "";
+    const mirrorInp = el("update-mirror-input");
+    const autoCheck = el("update-autocheck-check");
+    const pill = el("update-trust-pill");
+    const headline = el("update-version-headline");
+    const desc = el("update-status-desc");
+
+    if (mirrorInp) mirrorInp.value = cfg.custom_mirror_base_url || "";
+    if (autoCheck) autoCheck.checked = Boolean(cfg.auto_check_on_startup);
+    if (headline && !latestUpdateReport) {
+      headline.textContent = `当前版本 v${currentAppVersion} (${cfg.platform})`;
+    }
+    const primaryHost = hostFromBaseUrl(cfg.effective_primary_url);
+    if (pill) {
+      if (cfg.pq_pubkey_configured) {
+        const fp = cfg.pq_pubkey_fingerprint_short ? ` · ${cfg.pq_pubkey_fingerprint_short.slice(0, 8)}` : "";
+        pill.textContent = `ML-DSA-65${fp} · ${primaryHost}`;
+        pill.style.color = "var(--ok)";
+      } else {
+        pill.textContent = `未注入更新公钥 · ${primaryHost}`;
+        pill.style.color = "var(--muted)";
+      }
+    }
+    if (!cfg.pq_pubkey_configured && desc && !latestUpdateReport) {
+      desc.textContent = "当前本地构建未注入 APUSDESK_UPDATE_PQ_PUBKEY（正式发版流水线将自动内嵌 ML-DSA-65 后量子公钥）";
+    }
+  }
+
+  function openUpdateSettingsPanel() {
+    const settingsBtn = document.querySelector('.nav-item[data-nav="settings"]');
+    if (settingsBtn) {
+      settingsBtn.click();
+    }
+    const card = el("update-settings-card");
+    if (card) {
+      setTimeout(() => {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }, 40);
+    }
+  }
+
+  async function runUpdateCheck(manual = true) {
+    if (updateChecking || updateInstalling) return;
+    updateChecking = true;
+    const checkBtn = el("check-update-btn");
+    const desc = el("update-status-desc");
+    if (checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = "正在检查...";
+    }
+    if (manual && desc) {
+      desc.textContent = "正在通过 Cloudflare Pages 自定义域名直连拉取并核验 ML-DSA-65 后量子版本清单...";
+    }
+    try {
+      const report = await invoke("check_app_update");
+      latestUpdateReport = report;
+      renderVersionTagBadge();
+
+      const headline = el("update-version-headline");
+      const installBtn = el("install-update-btn");
+      const notesBox = el("update-notes-box");
+      const sizeStr =
+        report.download_size && report.download_size > 0
+          ? ` · 包大小 ${(report.download_size / 1048576).toFixed(1)} MB`
+          : "";
+
+      if (report.update_available) {
+        if (headline) {
+          headline.textContent = `发现新版本 v${report.latest_version}（当前 v${report.current_version}）`;
+        }
+        if (desc) {
+          desc.textContent = `${report.message}${sizeStr}`;
+        }
+        if (installBtn) {
+          installBtn.textContent = `立即热更新并重启 (v${report.latest_version})`;
+          installBtn.classList.remove("hidden");
+        }
+        if (notesBox) {
+          const cleanNotes = String(report.notes || "").trim();
+          if (cleanNotes) {
+            notesBox.textContent = `v${report.latest_version} 更新内容（发布于 ${report.published_at}）：\n${cleanNotes}`;
+            notesBox.classList.remove("hidden");
+          } else {
+            notesBox.classList.add("hidden");
+          }
+        }
+        pushAuditLine(`检测到新版本 v${report.latest_version}（后量子签名已核验 · ${report.source_label}）`);
+        showNoticeToast(`发现新版本 v${report.latest_version}，可在「画面与安全」一键热更新`);
+      } else {
+        if (headline) {
+          headline.textContent = `当前已是最新版本 v${report.current_version}`;
+        }
+        if (desc) {
+          desc.textContent = report.message;
+        }
+        installBtn?.classList.add("hidden");
+        notesBox?.classList.add("hidden");
+        if (manual) {
+          showNoticeToast(`✓ ${report.message}`);
+        }
+      }
+    } catch (e) {
+      const errMsg = String(e);
+      if (desc && manual) {
+        desc.textContent = `检查更新失败：${errMsg}`;
+      }
+      if (manual) {
+        showSecurityToast(`检查更新失败：${errMsg}`);
+      }
+    } finally {
+      updateChecking = false;
+      if (checkBtn && !updateInstalling) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = "检查更新";
+      }
+    }
+  }
+
+  async function runInstallUpdate() {
+    if (updateInstalling) return;
+    updateInstalling = true;
+    const installBtn = el("install-update-btn");
+    const checkBtn = el("check-update-btn");
+    const saveBtn = el("save-update-settings-btn");
+    const progWrap = el("update-progress-wrap");
+    const progFill = el("update-progress-fill");
+    const progText = el("update-progress-text");
+
+    if (installBtn) {
+      installBtn.disabled = true;
+      installBtn.textContent = "正在下载并校验...";
+    }
+    if (checkBtn) checkBtn.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (progWrap) progWrap.classList.remove("hidden");
+    if (progFill) progFill.style.width = "2%";
+    if (progText) progText.textContent = "正在连接国内 Cloudflare Pages 高速源并准备下载...";
+
+    try {
+      await invoke("install_app_update");
+    } catch (e) {
+      updateInstalling = false;
+      const errMsg = String(e);
+      if (progText) progText.textContent = `热更新中止：${errMsg}`;
+      if (installBtn) {
+        installBtn.disabled = false;
+        installBtn.textContent = latestUpdateReport?.latest_version
+          ? `重试热更新并重启 (v${latestUpdateReport.latest_version})`
+          : "立即热更新并重启";
+      }
+      if (checkBtn) checkBtn.disabled = false;
+      if (saveBtn) saveBtn.disabled = false;
+      showSecurityToast(`热更新失败：${errMsg}`);
+    }
+  }
+
+  async function saveUpdateSettings(silentToggle = false) {
+    const saveBtn = el("save-update-settings-btn");
+    const customMirrorBaseUrl = (el("update-mirror-input")?.value || "").trim();
+    const autoCheckOnStartup = Boolean(el("update-autocheck-check")?.checked);
+    if (saveBtn && !silentToggle) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+    }
+    try {
+      const prevMirror = lastSavedCustomMirror;
+      const updated = await invoke("set_update_settings", {
+        customMirrorBaseUrl,
+        autoCheckOnStartup,
+      });
+      if ((updated.custom_mirror_base_url || "") !== prevMirror) {
+        resetPendingUpdateUi(updated);
+      }
+      renderUpdateSettingsUi(updated);
+      const srcNote = updated.custom_mirror_base_url
+        ? `优选源 ${updated.custom_mirror_base_url}（自动回退 dl.alienware.eu.org 与 GitHub）`
+        : "默认源 https://dl.alienware.eu.org（自动回退 GitHub Releases）";
+      setUpdateFeedback(`✓ 热更新配置已保存：${srcNote}`, "ok");
+      if (!silentToggle) {
+        showNoticeToast("✓ 热更新源配置已保存");
+      }
+    } catch (e) {
+      if (silentToggle && el("update-autocheck-check")) {
+        el("update-autocheck-check").checked = !autoCheckOnStartup;
+      }
+      setUpdateFeedback(String(e), "err");
+      showSecurityToast(String(e));
+    } finally {
+      if (saveBtn && !silentToggle) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存热更新配置";
+      }
+    }
+  }
+
+  async function initHotUpdater() {
+    try {
+      const cfg = await invoke("get_update_settings");
+      renderUpdateSettingsUi(cfg);
+      if (cfg.auto_check_on_startup && cfg.pq_pubkey_configured) {
+        setTimeout(() => {
+          if (!state.connected && !updateChecking && !updateInstalling) {
+            runUpdateCheck(false);
+          }
+        }, 3200);
+      }
+    } catch (e) {
+      console.warn("get_update_settings:", e);
+    }
+  }
+
+  listen("apusdesk://update-progress", ({ payload }) => {
+    if (!payload) return;
+    const progWrap = el("update-progress-wrap");
+    const progFill = el("update-progress-fill");
+    const progText = el("update-progress-text");
+    if (progWrap) progWrap.classList.remove("hidden");
+    if (progFill && typeof payload.percent === "number") {
+      const pct = Math.max(0, Math.min(100, payload.percent));
+      progFill.style.width = `${pct.toFixed(1)}%`;
+    }
+    if (progText && payload.message) {
+      progText.textContent = String(payload.message);
+    }
+  });
+
+  listen("apusdesk://open-update-panel", () => {
+    if (!state.connected) {
+      openUpdateSettingsPanel();
+    }
+    runUpdateCheck(true);
+  });
+
+  el("app-version-label")?.addEventListener("click", () => {
+    openUpdateSettingsPanel();
+    if (!latestUpdateReport && !updateChecking && !updateInstalling) {
+      runUpdateCheck(true);
+    }
+  });
+  el("check-update-btn")?.addEventListener("click", () => runUpdateCheck(true));
+  el("install-update-btn")?.addEventListener("click", runInstallUpdate);
+  el("save-update-settings-btn")?.addEventListener("click", () => saveUpdateSettings(false));
+  el("update-autocheck-check")?.addEventListener("change", () => saveUpdateSettings(true));
+  el("update-mirror-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      saveUpdateSettings(false);
+    }
+  });
+
   loadVirtualMeshSettings();
+  initHotUpdater();
   refreshWindowsAccess();
   refreshConnectionHistory();
   refreshHostedAgentInfo().then(() => scanLanPeers());

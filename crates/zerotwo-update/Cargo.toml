@@ -1,0 +1,71 @@
+[package]
+name = "zerotwo-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["client"]
+installer = [
+    "dep:dirs",
+    "dep:flate2",
+    "dep:tar",
+    "dep:zip",
+    "dep:libc",
+    "dep:windows",
+]
+client = [
+    "installer",
+    "dep:tokio",
+    "dep:futures",
+    "dep:tracing",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+]
+
+[[bin]]
+name = "apusdesk-signer"
+path = "src/bin/apusdesk-signer.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+fips204 = { version = "0.5.1", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+semver = "1.0"
+zeroize = "1.6"
+
+# Client hot-update download & self-replacement dependencies
+tokio = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+dirs = { workspace = true, optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "json", "http2", "system-proxy"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+
+[build-dependencies]
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -53,6 +53,14 @@ use zerotwo_proto::{
     RemoteCursorShape, RpcRequest, RpcResponse, SystemInfo, UniMediaFrame, UniMediaStreamKind,
     drain_uni_media_stream, seq_is_newer, seq_is_older_or_equal,
 };
+use zerotwo_update::{
+    DEFAULT_UPDATE_BASE_URL, HotUpdateClient, PQ_SIGNATURE_ALGORITHM, PersistedUpdateSettings,
+    UpdateCheckReport, UpdateClientConfig, UpdateProgressEvent, VerifiedPendingUpdate,
+    WAIT_FOR_APUSDESK_PREFIX, apply_verified_update_and_spawn, cleanup_stale_update_files,
+    current_platform_key, embedded_pq_pubkey_b64, load_update_settings_in, parse_pq_public_key,
+    pq_pubkey_fingerprint_hex, save_update_settings_in, url_host_label,
+    wait_for_previous_instance,
+};
 
 struct GuiSessionWorkers {
     session: ZeroTwoClientSession,
@@ -597,6 +605,8 @@ struct ControllerAppState {
     allow_remote_clipboard_pull: AtomicBool,
     local_clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
     last_synced_clipboard: Arc<Mutex<String>>,
+    pending_update: Mutex<Option<VerifiedPendingUpdate>>,
+    update_busy: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1168,6 +1178,8 @@ impl ControllerAppState {
             allow_remote_clipboard_pull: AtomicBool::new(saved.allow_remote_clipboard_pull),
             local_clipboard: Arc::new(Mutex::new(None)),
             last_synced_clipboard: Arc::new(Mutex::new(String::new())),
+            pending_update: Mutex::new(None),
+            update_busy: AtomicBool::new(false),
         }
     }
 
@@ -1544,6 +1556,214 @@ async fn set_hosted_agent_permission(
 #[tauri::command]
 fn get_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateSettingsPayload {
+    current_version: String,
+    platform: String,
+    default_base_url: String,
+    custom_mirror_base_url: String,
+    effective_primary_url: String,
+    auto_check_on_startup: bool,
+    pq_algorithm: String,
+    pq_pubkey_configured: bool,
+    pq_pubkey_fingerprint_short: Option<String>,
+}
+
+fn build_update_settings_payload(settings: &PersistedUpdateSettings) -> UpdateSettingsPayload {
+    let fp_short = embedded_pq_pubkey_b64()
+        .and_then(|raw| parse_pq_public_key(raw).ok())
+        .map(|(_, bytes)| pq_pubkey_fingerprint_hex(&bytes)[..12].to_string());
+    let env_base = std::env::var("APUSDESK_UPDATE_BASE_URL")
+        .ok()
+        .and_then(|s| zerotwo_update::normalize_https_base_url(&s).ok());
+    let default_base = env_base.unwrap_or_else(|| DEFAULT_UPDATE_BASE_URL.to_string());
+    let effective_primary = if !settings.custom_mirror_base_url.trim().is_empty() {
+        settings.custom_mirror_base_url.clone()
+    } else {
+        default_base.clone()
+    };
+    UpdateSettingsPayload {
+        current_version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: current_platform_key().unwrap_or("unsupported").to_string(),
+        default_base_url: default_base,
+        custom_mirror_base_url: settings.custom_mirror_base_url.clone(),
+        effective_primary_url: effective_primary,
+        auto_check_on_startup: settings.auto_check_on_startup,
+        pq_algorithm: PQ_SIGNATURE_ALGORITHM.to_string(),
+        pq_pubkey_configured: fp_short.is_some(),
+        pq_pubkey_fingerprint_short: fp_short,
+    }
+}
+
+#[tauri::command]
+fn get_update_settings() -> UpdateSettingsPayload {
+    let cfg_dir = default_config_dir();
+    let settings = load_update_settings_in(&cfg_dir);
+    build_update_settings_payload(&settings)
+}
+
+#[tauri::command]
+fn set_update_settings(
+    state: State<'_, Arc<ControllerAppState>>,
+    custom_mirror_base_url: String,
+    auto_check_on_startup: bool,
+) -> Result<UpdateSettingsPayload, String> {
+    let cfg_dir = default_config_dir();
+    let prev = load_update_settings_in(&cfg_dir);
+    let next = PersistedUpdateSettings {
+        custom_mirror_base_url,
+        auto_check_on_startup,
+    };
+    let saved = save_update_settings_in(&cfg_dir, &next)
+        .map_err(|e| format!("保存热更新配置失败: {e:#}"))?;
+    if prev.custom_mirror_base_url != saved.custom_mirror_base_url {
+        *state.pending_update.lock() = None;
+    }
+    Ok(build_update_settings_payload(&saved))
+}
+
+#[tauri::command]
+async fn check_app_update(
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<UpdateCheckReport, String> {
+    if state.update_busy.load(Ordering::Acquire) {
+        return Err("正在下载并安装热更新，请稍候".into());
+    }
+    let cfg = UpdateClientConfig::production(env!("CARGO_PKG_VERSION"), default_config_dir())
+        .map_err(|e| format!("{e:#}"))?;
+    let client = HotUpdateClient::new(cfg).map_err(|e| format!("{e:#}"))?;
+    let (report, pending) = client
+        .check_for_updates()
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    *state.pending_update.lock() = pending;
+    Ok(report)
+}
+
+struct ResetBusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for ResetBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, Arc<ControllerAppState>>,
+) -> Result<(), String> {
+    if state
+        .update_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("正在执行热更新下载与安装，请勿重复点击".into());
+    }
+    let _busy_guard = ResetBusyGuard(&state.update_busy);
+
+    let cfg_dir = default_config_dir();
+    let cfg = UpdateClientConfig::production(env!("CARGO_PKG_VERSION"), cfg_dir.clone())
+        .map_err(|e| format!("{e:#}"))?;
+    let client = HotUpdateClient::new(cfg).map_err(|e| format!("{e:#}"))?;
+
+    let pending = if let Some(cached) = state.pending_update.lock().clone() {
+        cached
+    } else {
+        let initial_host = client
+            .candidate_manifest_urls()
+            .ok()
+            .and_then(|urls| urls.first().map(|u| url_host_label(u)))
+            .unwrap_or_else(|| "dl.alienware.eu.org".into());
+        let _ = app.emit(
+            "apusdesk://update-progress",
+            UpdateProgressEvent {
+                phase: "checking".into(),
+                source_label: initial_host,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 0.0,
+                message: "正在拉取并校验后量子签名版本清单...".into(),
+            },
+        );
+        let (_, fresh_pending) = client
+            .check_for_updates()
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let p = fresh_pending.ok_or_else(|| "当前已是最新版本，无需热更新".to_string())?;
+        *state.pending_update.lock() = Some(p.clone());
+        p
+    };
+
+    let stage_dir = cfg_dir.join("updates").join(format!(
+        "staging-{}-{}",
+        std::process::id(),
+        zerotwo_proto::now_unix_ms()
+    ));
+
+    let app_for_prog = app.clone();
+    let (pkg_path, winning_host) = client
+        .download_verified_asset(&pending, &stage_dir, move |ev| {
+            let _ = app_for_prog.emit("apusdesk://update-progress", ev);
+        })
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            format!("{e:#}")
+        })?;
+
+    let _ = app.emit(
+        "apusdesk://update-progress",
+        UpdateProgressEvent {
+            phase: "installing".into(),
+            source_label: winning_host.clone(),
+            downloaded_bytes: pending.asset.size,
+            total_bytes: pending.asset.size,
+            percent: 100.0,
+            message: format!(
+                "ML-DSA-65 后量子签名校验通过，正在原位替换 v{} 并重启...",
+                pending.manifest.version
+            ),
+        },
+    );
+
+    let artifact_name = pending.asset.artifact.clone();
+    let platform_key = pending.platform_key.clone();
+    let manifest_clone = pending.manifest.clone();
+    let pkg_for_install = pkg_path.clone();
+
+    let apply_res = tokio::task::spawn_blocking(move || {
+        apply_verified_update_and_spawn(
+            &pkg_for_install,
+            &artifact_name,
+            &platform_key,
+            &manifest_clone,
+        )
+    })
+    .await
+    .map_err(|e| format!("热更新安装任务异常终止: {e}"))?;
+
+    if let Err(e) = apply_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("{e:#}"));
+    }
+
+    let _ = app.emit(
+        "apusdesk://update-progress",
+        UpdateProgressEvent {
+            phase: "restarting".into(),
+            source_label: winning_host,
+            downloaded_bytes: pending.asset.size,
+            total_bytes: pending.asset.size,
+            percent: 100.0,
+            message: "热更新已完成，正在平滑重启新版 ApusDesk...".into(),
+        },
+    );
+
+    initiate_graceful_app_exit(app, state.inner().clone());
+    Ok(())
 }
 
 fn sync_theme_background(window: &tauri::WebviewWindow, theme: Option<Theme>) -> Theme {
@@ -3453,12 +3673,17 @@ fn restore_main_window(app: &AppHandle) {
 
 fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "打开 ApusDesk 主界面", true, None::<&str>)?;
+    let update_item =
+        MenuItem::with_id(app, "check_update", "检查版本热更新", true, None::<&str>)?;
     let min_item = MenuItem::with_id(app, "minimize", "最小化到任务栏", true, None::<&str>)?;
     let hide_item = MenuItem::with_id(app, "hide_tray", "隐藏到系统托盘", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "彻底退出 ApusDesk", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&show_item, &min_item, &hide_item, &sep, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &update_item, &min_item, &hide_item, &sep, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -3466,6 +3691,10 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .tooltip("ApusDesk — 远程桌面控制运行中")
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "show" => restore_main_window(app_handle),
+            "check_update" => {
+                restore_main_window(app_handle);
+                let _ = app_handle.emit("apusdesk://open-update-panel", true);
+            }
             "minimize" => {
                 if let Some(win) = app_handle.get_webview_window("main") {
                     let _ = win.show();
@@ -3509,15 +3738,32 @@ fn main() {
     if std::env::args().any(|a| a == INTERNAL_OVERLAY_HELPER_FLAG) {
         std::process::exit(run_native_overlay_helper_from_stdin());
     }
+    #[cfg(windows)]
+    if let Some(spec_arg) = std::env::args().skip(1).find_map(|a| {
+        if a == zerotwo_update::APPLY_ELEVATED_UPDATE_FLAG {
+            Some(None)
+        } else {
+            a.strip_prefix(zerotwo_update::APPLY_ELEVATED_UPDATE_PREFIX)
+                .map(|p| Some(PathBuf::from(p)))
+        }
+    }) {
+        if let Err(e) = zerotwo_update::run_elevated_windows_update_helper(
+            env!("CARGO_PKG_VERSION"),
+            spec_arg.as_deref(),
+        ) {
+            eprintln!("ApusDesk elevated hot-update error: {e:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
 
     init_platform_dpi_awareness();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(windows)]
     if let Some(pid) = raw_args
         .iter()
-        .find_map(|a| a.strip_prefix("--wait-for-apusdesk=")?.parse::<u32>().ok())
-        && zerotwo_agent::windows_host::wait_for_previous(pid).is_err()
+        .find_map(|a| a.strip_prefix(WAIT_FOR_APUSDESK_PREFIX)?.parse::<u32>().ok())
+        && wait_for_previous_instance(pid).is_err()
     {
         return;
     }
@@ -3544,6 +3790,8 @@ fn main() {
         }
         return;
     }
+
+    cleanup_stale_update_files();
 
     // On Windows, login auto-start (`--minimized`, or legacy `--background`) launches the GUI
     // minimized to the taskbar/tray rather than invisible headless mode. Pure headless mode runs
@@ -3586,6 +3834,10 @@ fn main() {
         .manage(shared_state)
         .invoke_handler(tauri::generate_handler![
             get_app_version,
+            get_update_settings,
+            set_update_settings,
+            check_app_update,
+            install_app_update,
             get_app_theme,
             set_app_theme,
             get_hosted_agent_info,

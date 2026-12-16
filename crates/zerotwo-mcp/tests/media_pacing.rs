@@ -58,6 +58,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResetTrackingReader<R> {
 #[derive(Debug, Clone, Copy)]
 struct PacingMetrics {
     fps: f64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     frames: usize,
     distinct_streams: usize,
     stream_resets: usize,

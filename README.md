@@ -50,7 +50,8 @@ ZeroTwo/
 │   ├── zerotwo-capture/   # xcap screen capture, WebP/JPEG/PNG encoding, Retina/HiDPI coordinate mapper
 │   ├── zerotwo-control/   # enigo mouse/keyboard, Chinese clipboard input, windows, AX UI tree, KillSwitch
 │   ├── zerotwo-agent/     # Controlled-side QUIC server, auth, permissions, async shell, live datagram streamer
-│   └── zerotwo-mcp/       # Official rmcp 3.12 stdio MCP Server + Local IPC Session Hub
+│   ├── zerotwo-mcp/       # Official rmcp 3.12 stdio MCP Server + Local IPC Session Hub
+│   └── zerotwo-update/    # NIST FIPS 204 ML-DSA-65 post-quantum signed binary hot-updater (Cloudflare Pages + GitHub fallback)
 └── apps/
     ├── zerotwo-daemon/    # Lightweight single-binary controlled-side Agent
     ├── zerotwo-cli/       # Controller CLI, MCP stdio server (`zerotwo-cli mcp`), Local IPC Hub
@@ -123,3 +124,26 @@ cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRIN
   }
 }
 ```
+
+---
+
+## In-App Post-Quantum Hot Update (Cloudflare Pages `dl.alienware.eu.org` + NIST FIPS 204 ML-DSA-65)
+
+ApusDesk ships built-in dual-platform binary hot-update (`ApusDesk.app` on macOS & portable / `%ProgramFiles%\ApusDesk\ApusDesk.exe` on Windows):
+
+- **Cardless Zero-Billing Mainland China Direct Pull**: Connects directly to `https://dl.alienware.eu.org` hosted on **Cloudflare Pages Free** (zero credit card required, unlimited static requests & bandwidth, zero overage billing risk; Windows `.zip` ~8.3 MB, macOS `.app.tar.gz` ~8.5 MB, macOS `.dmg` ~10 MB, and `latest.json` ~4 KB all stay well under Cloudflare Pages' 25 MiB per-file limit). Each release atomically overwrites the Cloudflare Pages deployment with only the latest version, while all historical builds remain archived on GitHub Releases with automatic multi-source failover (and optional user CNAME mirror in **画面与安全 → 软件热更新**).
+- **Post-Quantum Signature & Anti-Rollback Protection**: Both `latest.json` and per-platform packages (`.app.tar.gz` / `-windows-x64.zip`) are verified with **NIST FIPS 204 ML-DSA-65** lattice signatures (`fips204`) plus streaming SHA-256 and strict SemVer anti-downgrade / anti-rollback enforcement before atomic in-place replacement.
+
+### One-Time CI / Cloudflare Pages Setup (No Credit Card Required)
+
+1. **Create Cloudflare Pages Project & Bind Custom Domain `dl.alienware.eu.org`**:
+   - In Cloudflare Dashboard → **Workers & Pages → Create → Pages → Upload assets (Direct Upload)** *(do **not** choose "Connect to Git", otherwise routine `git push` commits would trigger empty Pages builds overwriting release binaries)*, create a Direct Upload Pages project named **`apusdesk-dl`** (or simply let the first `release.yml` workflow run auto-create `apusdesk-dl` via Wrangler), then open **Custom domains → Set up a custom domain** and bind **`dl.alienware.eu.org`**.
+2. **Generate ML-DSA-65 Post-Quantum Signing Seed**:
+   ```bash
+   cargo run --release -p zerotwo-update --bin apusdesk-signer --no-default-features -- keygen
+   ```
+3. **Configure GitHub Repository Secrets & Optional Variables** (`Settings → Secrets and variables → Actions`):
+   - `APUSDESK_UPDATE_SIGNING_KEY`: 64-hex-char 32-byte ML-DSA-65 seed printed by `keygen` (its public key is automatically derived and embedded into macOS & Windows builds during `release.yml`, or paste `APUSDESK_UPDATE_PQ_PUBKEY` into `BUILTIN_UPDATE_PQ_PUBKEY_B64` for offline local builds).
+   - `CLOUDFLARE_ACCOUNT_ID`: 32-character hex Cloudflare Account ID (shown on the **Workers & Pages → Overview** right sidebar).
+   - `CLOUDFLARE_API_TOKEN`: Cloudflare API Token created under **My Profile → API Tokens → Create Custom Token** with **`Account → Cloudflare Pages → Edit`** permission.
+   - *(Optional Variables)* `CF_PAGES_PROJECT_NAME` (defaults to `apusdesk-dl`), `UPDATE_PUBLIC_BASE_URL` (defaults to `https://dl.alienware.eu.org`).

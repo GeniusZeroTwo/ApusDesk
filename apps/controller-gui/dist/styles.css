@@ -224,14 +224,34 @@ body.in-session .launcher-shell {
 }
 
 .nav-version-tag {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
   text-align: center;
   color: var(--muted);
   font-size: 11.5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   letter-spacing: 0.2px;
-  padding: 4px 8px;
-  opacity: 0.82;
-  user-select: text;
+  padding: 5px 8px;
+  opacity: 0.88;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.nav-version-tag:hover {
+  background: var(--surface-btn);
+  color: var(--text);
+  border-color: var(--border);
+  opacity: 1;
+}
+
+.nav-version-tag.has-update {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  font-weight: 600;
+  opacity: 1;
 }
 
 .status-pill {
@@ -1930,4 +1950,49 @@ textarea {
 .security-toast.info-toast {
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+.update-progress-wrap {
+  margin: 12px 0 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--card-inner);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.12s linear;
+}
+
+.update-progress-text {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.update-notes-box {
+  margin: 10px 0 4px;
+  max-height: 140px;
+  overflow-y: auto;
+  background: var(--surface-code);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--code-text);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
