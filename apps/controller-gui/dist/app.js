@@ -4474,7 +4474,7 @@
     }
   });
 
-  let currentAppVersion = "0.8.5";
+  let currentAppVersion = "0.8.6";
   let latestUpdateReport = null;
   let lastSavedCustomMirror = "";
   let updateChecking = false;
@@ -4488,11 +4488,11 @@
     if (latestUpdateReport && latestUpdateReport.update_available) {
       tag.textContent = `v${currentAppVersion} · 新版 v${latestUpdateReport.latest_version} ↑`;
       tag.classList.add("has-update");
-      tag.title = `发现新版本 v${latestUpdateReport.latest_version}，点击前往一键热更新`;
+      tag.title = "查看更新";
     } else {
       tag.textContent = `v${currentAppVersion}`;
       tag.classList.remove("has-update");
-      tag.title = "点击检查软件热更新";
+      tag.title = "检查更新";
     }
   }
 
@@ -4706,26 +4706,8 @@
     });
   });
 
-  // ==================== 软件二进制热更新 (GitHub Releases 直连 + ML-DSA-65 后量子签名) ====================
-  function hostFromBaseUrl(url) {
-    return String(url || "https://github.com")
-      .replace(/^https?:\/\//i, "")
-      .split("/")[0] || "github.com";
-  }
-
-  function setUpdateFeedback(text, tone = "muted") {
-    const msg = el("update-feedback-msg");
-    if (!msg) return;
-    msg.textContent = text;
-    msg.style.color =
-      tone === "ok"
-        ? "var(--ok)"
-        : tone === "err"
-          ? "var(--danger)"
-          : "var(--muted)";
-  }
-
-  function resetPendingUpdateUi(cfg) {
+  // ==================== 软件更新 ====================
+  function resetPendingUpdateUi() {
     latestUpdateReport = null;
     renderVersionTagBadge();
     el("install-update-btn")?.classList.add("hidden");
@@ -4734,10 +4716,7 @@
     const desc = el("update-status-desc");
     if (desc) {
       desc.style.color = "";
-      desc.textContent =
-        cfg && !cfg.pq_pubkey_configured
-          ? "当前本地构建未注入 APUSDESK_UPDATE_PQ_PUBKEY（正式发版流水线将自动内嵌 ML-DSA-65 后量子公钥）"
-          : "点击右侧「检查更新」拉取最新后量子签名版本清单";
+      desc.textContent = "";
     }
   }
 
@@ -4750,28 +4729,16 @@
     lastSavedCustomMirror = cfg.custom_mirror_base_url || "";
     const mirrorInp = el("update-mirror-input");
     const autoCheck = el("update-autocheck-check");
-    const pill = el("update-trust-pill");
     const headline = el("update-version-headline");
     const desc = el("update-status-desc");
 
     if (mirrorInp) mirrorInp.value = cfg.custom_mirror_base_url || "";
     if (autoCheck) autoCheck.checked = Boolean(cfg.auto_check_on_startup);
     if (headline && !latestUpdateReport) {
-      headline.textContent = `当前版本 v${currentAppVersion} (${cfg.platform})`;
-    }
-    const primaryHost = hostFromBaseUrl(cfg.effective_primary_url);
-    if (pill) {
-      if (cfg.pq_pubkey_configured) {
-        const fp = cfg.pq_pubkey_fingerprint_short ? ` · ${cfg.pq_pubkey_fingerprint_short.slice(0, 8)}` : "";
-        pill.textContent = `ML-DSA-65${fp} · ${primaryHost}`;
-        pill.style.color = "var(--ok)";
-      } else {
-        pill.textContent = `未注入更新公钥 · ${primaryHost}`;
-        pill.style.color = "var(--muted)";
-      }
+      headline.textContent = `当前版本 v${currentAppVersion}`;
     }
     if (!cfg.pq_pubkey_configured && desc && !latestUpdateReport) {
-      desc.textContent = "当前本地构建未注入 APUSDESK_UPDATE_PQ_PUBKEY（正式发版流水线将自动内嵌 ML-DSA-65 后量子公钥）";
+      desc.textContent = "此版本暂不支持在线更新";
     }
   }
 
@@ -4788,7 +4755,7 @@
     }
   }
 
-  function normalizeUpdateUiError(err, appVer) {
+  function normalizeUpdateUiError(err) {
     let payload = err;
     if (typeof payload === "string" && payload.trim().startsWith("{")) {
       try {
@@ -4799,102 +4766,41 @@
       } catch (_) {}
     }
 
-    if (
-      payload &&
-      typeof payload === "object" &&
-      typeof payload.kind === "string" &&
-      typeof payload.message === "string"
-    ) {
-      return {
-        kind: payload.kind || "unknown",
-        headline:
-          typeof payload.headline === "string" && payload.headline ? payload.headline : null,
-        message: payload.message,
-        isSecurityAlert: Boolean(payload.is_security_alert),
-        clearPending: Boolean(payload.clear_pending),
-      };
-    }
-
     const raw = String((payload && payload.message) || payload || "").trim();
-    const isSecurity =
+    const isSecurity = payload?.is_security_alert || payload?.kind === "security_verification_failed" ||
       /安全或完整性校验未通过|签名|SHA-256|回滚|防降级|公钥指纹|篡改|拦截不安全的重定向|体积过大|超出最大体积限制|超出签名清单上限|超出安全上限|字节大小不匹配|不支持的签名算法|schema_version|逃逸|非法路径/.test(
         raw
       );
     if (isSecurity) {
       return {
         kind: "security_verification_failed",
-        headline: null,
-        message:
-          raw.startsWith("更新安全校验") || raw.startsWith("更新包安全")
-            ? raw
-            : `更新安全校验未通过：${raw}`,
+        message: "安全校验失败，已阻止更新",
         isSecurityAlert: true,
         clearPending: true,
       };
     }
 
-    if (/HTTP\s*(404|204|410)\b/i.test(raw)) {
-      const cleanVer = String(appVer || "")
-        .replace(/^[vV]/, "")
-        .trim();
-      const verSuffix = cleanVer ? ` v${cleanVer}` : "";
-      return {
-        kind: "no_published_manifest",
-        headline: cleanVer ? `当前已是最新版本 v${cleanVer}` : null,
-        message: `暂无可用更新，当前已是最新版本${verSuffix}`,
-        isSecurityAlert: false,
-        clearPending: true,
-      };
-    }
-
-    if (/HTTP\s*5\d\d\b|正在同步或下载源暂不可用|正在同步或暂不可用/i.test(raw)) {
-      return {
-        kind: "service_unavailable",
-        headline: null,
-        message:
-          raw && !/HTTP\s*5\d\d\b/i.test(raw)
-            ? raw
-            : "暂无可用更新（更新源正在同步或暂不可用，请稍后再试）",
-        isSecurityAlert: false,
-        clearPending: false,
-      };
-    }
-
-    if (/无法从任何更新源|连接失败|网络连接中断|握手与响应头超时|超时|dns|connect/i.test(raw)) {
-      return {
-        kind: "network_unreachable",
-        headline: null,
-        message:
-          raw.startsWith("下载更新包时") || raw.startsWith("暂时无法连接")
-            ? raw
-            : "暂时无法连接更新服务器，请检查网络后重试",
-        isSecurityAlert: false,
-        clearPending: false,
-      };
-    }
-
-    const isAlreadyLatest = /^当前已是最新版本|^暂无可用更新，当前已是最新版本/.test(raw);
+    const kind = payload?.kind || (/HTTP\s*(404|204|410)\b|当前已是最新版本/i.test(raw)
+      ? "no_published_manifest" : "unknown");
+    const messages = {
+      no_published_manifest: "暂无可用更新",
+      network_unreachable: "连接失败，请检查网络",
+      busy: "正在更新，请稍候",
+      configuration_error: "请检查更新设置",
+      install_operational_error: "安装失败，请重试",
+    };
     return {
-      kind: isAlreadyLatest ? "no_published_manifest" : "unknown",
-      headline: null,
-      message: raw || "暂无可用更新，请稍后再试",
+      kind,
+      message: messages[kind] || "更新暂不可用，请稍后重试",
       isSecurityAlert: false,
-      clearPending: isAlreadyLatest,
+      clearPending: payload?.clear_pending ?? (kind === "no_published_manifest"),
     };
   }
 
   async function runUpdateCheck(manual = true) {
     if (updateInstalling) return;
-    const checkingMessage = "正在检查更新并核验版本清单签名…";
     if (updateChecking) {
-      if (manual && !updateCheckManual) {
-        updateCheckManual = true;
-        const descInFlight = el("update-status-desc");
-        if (descInFlight) {
-          descInFlight.style.color = "";
-          descInFlight.textContent = checkingMessage;
-        }
-      }
+      if (manual) updateCheckManual = true;
       if (updateCheckPromise) {
         await updateCheckPromise;
       }
@@ -4907,17 +4813,17 @@
     const desc = el("update-status-desc");
     if (checkBtn) {
       checkBtn.disabled = true;
-      checkBtn.textContent = "正在检查...";
+      checkBtn.textContent = "检查中…";
     }
     if (updateCheckManual && desc) {
       desc.style.color = "";
-      desc.textContent = checkingMessage;
+      desc.textContent = "";
+      el("update-progress-wrap")?.classList.add("hidden");
     }
 
     updateCheckPromise = (async () => {
       try {
         const report = await invoke("check_app_update");
-        const isManual = updateCheckManual;
         latestUpdateReport = report;
         renderVersionTagBadge();
         if (desc) {
@@ -4929,52 +4835,50 @@
         const notesBox = el("update-notes-box");
         const sizeStr =
           report.download_size && report.download_size > 0
-            ? ` · 包大小 ${(report.download_size / 1048576).toFixed(1)} MB`
+            ? ` · ${(report.download_size / 1048576).toFixed(1)} MB`
             : "";
 
         if (report.update_available) {
           if (headline) {
-            headline.textContent = `发现新版本 v${report.latest_version}（当前 v${report.current_version}）`;
+            headline.textContent = `发现新版本 v${report.latest_version}`;
           }
           if (desc) {
-            desc.textContent = `${report.message}${sizeStr}`;
+            desc.textContent = `当前版本 v${report.current_version}${sizeStr}`;
           }
           if (installBtn) {
-            installBtn.textContent = `立即热更新并重启 (v${report.latest_version})`;
+            installBtn.textContent = "更新并重启";
             installBtn.classList.remove("hidden");
           }
           if (notesBox) {
             const cleanNotes = String(report.notes || "").trim();
             if (cleanNotes) {
-              notesBox.textContent = `v${report.latest_version} 更新内容（发布于 ${report.published_at}）：\n${cleanNotes}`;
+              el("update-notes").textContent = cleanNotes;
+              notesBox.open = false;
               notesBox.classList.remove("hidden");
             } else {
               notesBox.classList.add("hidden");
             }
           }
-          pushAuditLine(`检测到新版本 v${report.latest_version}（后量子签名已核验 · ${report.source_label}）`);
-          showNoticeToast(`发现新版本 v${report.latest_version}，可在「画面与安全」一键热更新`);
+          pushAuditLine(`发现新版本 v${report.latest_version}`);
+          if (!updateCheckManual) showNoticeToast(`发现新版本 v${report.latest_version}`);
         } else {
           if (headline) {
-            headline.textContent = `当前已是最新版本 v${report.current_version}`;
+            headline.textContent = report.latest_version === report.current_version
+              ? `已是最新版本 v${report.current_version}`
+              : `当前版本 v${report.current_version}`;
           }
           if (desc) {
-            desc.textContent = report.message;
+            desc.textContent = report.latest_version === report.current_version ? "" : "暂无可用更新";
           }
           installBtn?.classList.add("hidden");
           notesBox?.classList.add("hidden");
-          if (isManual) {
-            showNoticeToast(`✓ ${report.message}`);
-          }
         }
       } catch (e) {
         const isManual = updateCheckManual;
-        const uiErr = normalizeUpdateUiError(e, currentAppVersion);
-        if (uiErr.clearPending) {
-          latestUpdateReport = null;
-          renderVersionTagBadge();
-          el("install-update-btn")?.classList.add("hidden");
-          el("update-notes-box")?.classList.add("hidden");
+        const uiErr = normalizeUpdateUiError(e);
+        if (uiErr.clearPending) resetPendingUpdateUi();
+        if (!latestUpdateReport?.update_available) {
+          el("update-version-headline").textContent = `当前版本 v${currentAppVersion}`;
         }
         if (uiErr.isSecurityAlert) {
           if (desc) {
@@ -4985,23 +4889,7 @@
           if (isManual) {
             showSecurityToast(uiErr.message);
           }
-        } else if (isManual) {
-          const headline = el("update-version-headline");
-          if (headline && uiErr.headline) {
-            headline.textContent = uiErr.headline;
-          }
-          if (desc) {
-            desc.style.color = "";
-            desc.textContent = uiErr.message;
-          }
-          const toastText =
-            uiErr.kind === "no_published_manifest" ? `✓ ${uiErr.message}` : uiErr.message;
-          showNoticeToast(toastText);
-        } else if (uiErr.kind === "no_published_manifest") {
-          const headline = el("update-version-headline");
-          if (headline && uiErr.headline) {
-            headline.textContent = uiErr.headline;
-          }
+        } else if (isManual || uiErr.kind === "no_published_manifest") {
           if (desc) {
             desc.style.color = "";
             desc.textContent = uiErr.message;
@@ -5034,59 +4922,38 @@
 
     if (installBtn) {
       installBtn.disabled = true;
-      installBtn.textContent = "正在下载并校验...";
+      installBtn.textContent = "更新中…";
     }
     if (checkBtn) checkBtn.disabled = true;
     if (saveBtn) saveBtn.disabled = true;
     if (progWrap) progWrap.classList.remove("hidden");
     if (progFill) progFill.style.width = "2%";
-    if (progText) progText.textContent = "正在连接更新源并准备下载...";
+    if (progText) progText.textContent = "准备下载…";
 
     try {
       await invoke("install_app_update");
     } catch (e) {
       updateInstalling = false;
-      const uiErr = normalizeUpdateUiError(e, currentAppVersion);
+      const uiErr = normalizeUpdateUiError(e);
       if (uiErr.clearPending) {
-        latestUpdateReport = null;
-        renderVersionTagBadge();
-        installBtn?.classList.add("hidden");
-        el("update-notes-box")?.classList.add("hidden");
+        resetPendingUpdateUi();
+        el("update-version-headline").textContent = `当前版本 v${currentAppVersion}`;
       }
       if (installBtn) {
         installBtn.disabled = false;
-        installBtn.textContent = latestUpdateReport?.latest_version
-          ? `重试热更新并重启 (v${latestUpdateReport.latest_version})`
-          : "立即热更新并重启";
+        installBtn.textContent = "重试并重启";
       }
       if (checkBtn) checkBtn.disabled = false;
       if (saveBtn) saveBtn.disabled = false;
 
+      progWrap?.classList.add("hidden");
+      if (desc) {
+        desc.style.color = uiErr.isSecurityAlert ? "var(--danger)" : "";
+        desc.textContent = uiErr.message;
+      }
       if (uiErr.isSecurityAlert) {
-        if (progText) {
-          progText.textContent = `热更新安全拦截：${uiErr.message}`;
-        }
-        if (desc) {
-          desc.style.color = "var(--danger)";
-          desc.textContent = uiErr.message;
-        }
         pushAuditLine(uiErr.message);
         showSecurityToast(uiErr.message);
-      } else {
-        if (uiErr.headline) {
-          const headline = el("update-version-headline");
-          if (headline) headline.textContent = uiErr.headline;
-        }
-        if (progText) {
-          progText.textContent = uiErr.message;
-        }
-        if (desc && uiErr.clearPending) {
-          desc.style.color = "";
-          desc.textContent = uiErr.message;
-        }
-        const toastText =
-          uiErr.kind === "no_published_manifest" ? `✓ ${uiErr.message}` : uiErr.message;
-        showNoticeToast(toastText);
       }
     }
   }
@@ -5106,27 +4973,20 @@
         autoCheckOnStartup,
       });
       if ((updated.custom_mirror_base_url || "") !== prevMirror) {
-        resetPendingUpdateUi(updated);
+        resetPendingUpdateUi();
       }
       renderUpdateSettingsUi(updated);
-      const preferred = updated.effective_primary_url;
-      const srcNote = updated.custom_mirror_base_url || hostFromBaseUrl(preferred) !== "github.com"
-        ? `优先使用 ${preferred}，失败时直连 GitHub Releases`
-        : "仅使用 GitHub Releases";
-      setUpdateFeedback(`✓ 热更新配置已保存：${srcNote}`, "ok");
-      if (!silentToggle) {
-        showNoticeToast("✓ 热更新源配置已保存");
-      }
+      if (!silentToggle) showNoticeToast("已保存");
     } catch (e) {
       if (silentToggle && el("update-autocheck-check")) {
         el("update-autocheck-check").checked = !autoCheckOnStartup;
       }
-      setUpdateFeedback(String(e), "err");
-      showSecurityToast(String(e));
+      showNoticeToast(/镜像|域名|地址|https|IP/i.test(String(e))
+        ? "请输入有效的 HTTPS 下载地址" : "保存失败，请重试");
     } finally {
       if (saveBtn && !silentToggle) {
         saveBtn.disabled = false;
-        saveBtn.textContent = "保存热更新配置";
+        saveBtn.textContent = "保存";
       }
     }
   }
@@ -5157,8 +5017,15 @@
       const pct = Math.max(0, Math.min(100, payload.percent));
       progFill.style.width = `${pct.toFixed(1)}%`;
     }
-    if (progText && payload.message) {
-      progText.textContent = String(payload.message);
+    if (progText) {
+      const phases = {
+        checking: "准备下载…",
+        downloading: `正在下载 ${Math.round(payload.percent || 0)}%`,
+        verifying: "正在验证…",
+        installing: "正在安装…",
+        restarting: "正在重启…",
+      };
+      progText.textContent = phases[payload.phase] || "正在更新…";
     }
   });
 

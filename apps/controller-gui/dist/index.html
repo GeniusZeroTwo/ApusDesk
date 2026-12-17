@@ -37,7 +37,7 @@
 
       <div class="nav-footer">
         <span id="self-agent-badge" class="status-pill status-idle">正在初始化服务...</span>
-        <button type="button" id="app-version-label" class="nav-version-tag" title="点击检查软件热更新">v0.8.5</button>
+        <button type="button" id="app-version-label" class="nav-version-tag" title="检查更新">v0.8.6</button>
       </div>
     </nav>
 
@@ -437,21 +437,17 @@
 
         <section id="update-settings-card" class="settings-card">
           <div class="card-head compact">
-            <div>
-              <h2>软件热更新（ML-DSA-65 后量子签名校验）</h2>
-              <p class="card-sub">默认直连 GitHub Releases。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
-            </div>
-            <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · github.com</span>
+            <h2>软件更新</h2>
           </div>
 
           <div class="form-row">
             <div>
-              <div id="update-version-headline" class="form-title">当前版本 v0.8.5</div>
-              <div id="update-status-desc" class="form-desc">点击右侧「检查更新」拉取最新后量子签名版本清单</div>
+              <div id="update-version-headline" class="form-title">当前版本 v0.8.6</div>
+              <div id="update-status-desc" class="form-desc" role="status"></div>
             </div>
             <div class="hero-foot-btns">
               <button type="button" id="check-update-btn" class="icon-btn">检查更新</button>
-              <button type="button" id="install-update-btn" class="btn-connect btn-sm hidden">立即热更新并重启</button>
+              <button type="button" id="install-update-btn" class="btn-connect btn-sm hidden">更新并重启</button>
             </div>
           </div>
 
@@ -462,38 +458,30 @@
             <div id="update-progress-text" class="update-progress-text">准备下载更新...</div>
           </div>
 
-          <pre id="update-notes-box" class="update-notes-box hidden"></pre>
+          <details id="update-notes-box" class="hidden">
+            <summary>更新内容</summary>
+            <div id="update-notes" class="update-notes-box"></div>
+          </details>
 
           <div class="form-row">
-            <div>
-              <div class="form-title">启动时自动检查新版本</div>
-              <div class="form-desc">启动时检查并核验版本清单。点击「立即热更新」后才会下载完整更新包并重启。</div>
-            </div>
+            <label class="form-title" for="update-autocheck-check">启动时自动检查更新</label>
             <label class="switch">
               <input type="checkbox" id="update-autocheck-check" checked />
               <span class="slider"></span>
             </label>
           </div>
 
-          <div class="form-row">
-            <div>
-              <label class="form-title" for="update-mirror-input">优选下载域名 / CNAME 镜像源（可选）</label>
-              <div class="form-desc">留空仅使用 GitHub。填写 HTTPS 镜像地址后，优先使用该镜像，失败时回退到 GitHub。</div>
-            </div>
+          <div class="form-row update-address-row">
+            <label class="form-title" for="update-mirror-input">下载地址</label>
             <div class="mesh-inline-input-wrap">
               <input
                 id="update-mirror-input"
-                type="text"
-                placeholder="留空直连 GitHub Releases"
+                type="url"
+                placeholder="可选，留空使用默认地址"
                 autocomplete="off"
+                spellcheck="false"
               />
-            </div>
-          </div>
-
-          <div class="mesh-actions-foot">
-            <span id="update-feedback-msg" class="foot-tip">配置镜像域名后，发现新版本时会用更新包的前 64 KiB 测速，自动选择可用 IP。</span>
-            <div class="hero-foot-btns">
-              <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
+              <button type="button" id="save-update-settings-btn" class="btn-outline">保存</button>
             </div>
           </div>
         </section>

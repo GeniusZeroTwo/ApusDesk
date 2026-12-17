@@ -684,6 +684,7 @@ body.in-session .launcher-shell {
 }
 
 input[type="text"],
+input[type="url"],
 input[type="password"],
 textarea,
 select {
@@ -700,6 +701,7 @@ select {
 }
 
 input[type="text"]:focus,
+input[type="url"]:focus,
 input[type="password"]:focus,
 textarea:focus,
 select:focus {
@@ -1950,6 +1952,31 @@ textarea {
 .security-toast.info-toast {
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+#update-status-desc:empty {
+  display: none;
+}
+
+#update-settings-card .form-row {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.update-address-row .mesh-inline-input-wrap {
+  flex: 1 1 240px;
+}
+
+#update-mirror-input {
+  flex: 1;
+  min-width: 0;
+}
+
+#update-notes-box summary {
+  margin-top: 10px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
 }
 
 .update-progress-wrap {

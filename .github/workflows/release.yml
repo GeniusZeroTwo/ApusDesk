@@ -288,7 +288,7 @@ jobs:
 
           NOTES_TEXT="${RELEASE_NOTES}"
           if [[ -z "${NOTES_TEXT}" ]]; then
-            NOTES_TEXT="ApusDesk ${RELEASE_TAG} 双端热更新发布（GitHub Releases 下载网关 + NIST FIPS 204 ML-DSA-65 后量子签名校验）"
+            NOTES_TEXT="主界面和远控窗口分别记忆大小，更新设置更简洁。"
           fi
 
           cargo build --release -p zerotwo-update --bin apusdesk-signer --no-default-features
