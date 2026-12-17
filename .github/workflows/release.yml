@@ -27,7 +27,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate workspace version & resolve release tag
         id: meta
@@ -89,7 +89,7 @@ jobs:
           ./scripts/package-macos.sh
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ApusDesk-macos-arm64
           if-no-files-found: error
@@ -105,7 +105,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate workspace version & resolve release tag
         id: meta
@@ -178,7 +178,7 @@ jobs:
         run: ./scripts/package-windows.ps1
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ApusDesk-windows-x64
           if-no-files-found: error
@@ -194,13 +194,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ApusDesk-windows-x64
           path: dist-artifacts
 
       - name: Create or update GitHub Release with Windows binaries
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-windows.outputs.release_tag }}
           name: "ApusDesk ${{ needs.build-windows.outputs.release_tag }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
@@ -217,13 +217,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ApusDesk-macos-arm64
           path: dist-artifacts
 
       - name: Attach macOS DMG & hot-update bundle to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-macos.outputs.release_tag }}
           name: "ApusDesk ${{ needs.build-macos.outputs.release_tag }} — 纯原生 QUIC P2P 零中转极速直连架构版 (macOS + Windows)"
@@ -241,7 +241,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -250,13 +250,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Download macOS release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ApusDesk-macos-arm64
           path: dist-pages/macos
 
       - name: Download Windows release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ApusDesk-windows-x64
           path: dist-pages/windows
@@ -324,7 +324,7 @@ jobs:
 
       - name: Attach latest.json manifest to GitHub Release
         if: steps.sign.outputs.signed == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-macos.outputs.release_tag }}
           files: |
