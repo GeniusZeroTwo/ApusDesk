@@ -130,13 +130,13 @@ cargo run --release -p zerotwo-cli -- --direct 100.88.12.5:19020 --token <PAIRIN
 
 ---
 
-## In-App Hot Update (GitHub Releases gateway `dl.alienware.eu.org` + ML-DSA-65)
+## In-App Hot Update (GitHub Releases + ML-DSA-65)
 
 ApusDesk ships built-in dual-platform binary hot-update (`ApusDesk.app` on macOS & portable / `%ProgramFiles%\ApusDesk\ApusDesk.exe` on Windows):
 
-- **Downloads**: The updater checks and downloads from [ApusDesk GitHub Releases](https://github.com/GeniusZeroTwo/ApusDesk/releases) directly, falling back to [dl.alienware.eu.org](https://dl.alienware.eu.org/). An optional preferred HTTPS mirror takes precedence over both. Enter `https://dl.alienware.eu.org` to try the gateway first, or leave the field empty for direct GitHub downloads.
+- **Downloads**: By default the updater uses only [ApusDesk GitHub Releases](https://github.com/GeniusZeroTwo/ApusDesk/releases), even if a signed manifest lists additional mirrors. To try a mirror before GitHub, enter its HTTPS base URL in settings (e.g. `https://dl.alienware.eu.org`), use `--mirror` in the CLI, or set `APUSDESK_UPDATE_BASE_URL`.
 - **Gateway**: The Pages Worker streams current and historical `/releases/v<version>/<filename>` downloads from GitHub. Only approved ApusDesk filenames are accepted. The Worker handles GitHub redirects, `HEAD`, and single byte ranges. The Pages static file limit of 25 MiB does not apply to streamed installers. Gateway downloads count toward Workers request quotas.
-- **Gateway route selection**: While checking for updates the client tests HTTPS connections to up to four public addresses for `dl.alienware.eu.org` (system DNS, supplemented by Cloudflare DNS over HTTPS if fewer than two are available). Only after verifying a newer signed release does it race 64 KiB ranges of the platform package. The first valid complete range wins for five minutes. The URL, TLS hostname and signature checks are preserved; the normal resolver remains a fallback. This optimizes the official gateway without overriding GitHub or a preferred mirror.
+- **Mirror route selection**: Only when a mirror domain is configured, the client tests HTTPS connections to up to four public addresses for that domain (system DNS, supplemented by Cloudflare DNS over HTTPS if fewer than two are available). After verifying a newer signed release it races 64 KiB ranges of the platform package. The first valid complete range wins for five minutes. TLS hostname and signature checks are preserved; the normal resolver remains a fallback.
 - **Publication**: The home page and byte-for-byte signed `/latest.json` remain static. `release.yml` calls `gateway.yml` after uploading the signed manifest. Changes to `gateway/` on `main` or a manual run of `gateway.yml` refresh the gateway from the latest public release without rebuilding the app. The workflow verifies the signature and tests all asset digests on a preview before switching production. For local routing tests run `node --test gateway/worker.test.mjs`.
 - **Post-Quantum Signature & Anti-Rollback Protection**: Both `latest.json` and per-platform packages (`.app.tar.gz` / `-windows-x64.zip`) are verified with **NIST FIPS 204 ML-DSA-65** lattice signatures (`fips204`) plus streaming SHA-256 and strict SemVer anti-downgrade / anti-rollback enforcement before atomic in-place replacement.
 

@@ -344,7 +344,7 @@
           <div class="form-row" style="margin-top:6px;">
             <div>
               <div class="form-title">连接时自动按被控比例贴合主控窗口大小</div>
-              <div class="form-desc">窗口模式下发起远控时，自动按被控端分辨率长宽比调整本机窗口尺寸，既不变形也无黑边</div>
+              <div class="form-desc">主界面和远控窗口分别记忆大小。开启后，连接时优先按被控屏幕比例调整远控窗口，断开后恢复主界面大小。</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="settings-auto-fit-window-check" />
@@ -439,7 +439,7 @@
           <div class="card-head compact">
             <div>
               <h2>软件热更新（ML-DSA-65 后量子签名校验）</h2>
-              <p class="card-sub">默认直连 GitHub Releases，失败时自动使用 dl.alienware.eu.org 下载网关。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
+              <p class="card-sub">默认直连 GitHub Releases。客户端会核验更新包签名和 SHA-256，并阻止版本降级。</p>
             </div>
             <span id="update-trust-pill" class="peer-pill">ML-DSA-65 · github.com</span>
           </div>
@@ -467,7 +467,7 @@
           <div class="form-row">
             <div>
               <div class="form-title">启动时自动检查新版本</div>
-              <div class="form-desc">发现新版本后，自动用更新包的前 64 KiB 测试网关线路。点击「立即热更新」后才会下载完整更新包并重启。</div>
+              <div class="form-desc">启动时检查并核验版本清单。点击「立即热更新」后才会下载完整更新包并重启。</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="update-autocheck-check" checked />
@@ -478,7 +478,7 @@
           <div class="form-row">
             <div>
               <label class="form-title" for="update-mirror-input">优选下载域名 / CNAME 镜像源（可选）</label>
-              <div class="form-desc">留空直连 GitHub。填写 https://dl.alienware.eu.org 可优先使用官方网关，也可填写自己的 HTTPS 镜像地址。</div>
+              <div class="form-desc">留空仅使用 GitHub。填写 HTTPS 镜像地址后，优先使用该镜像，失败时回退到 GitHub。</div>
             </div>
             <div class="mesh-inline-input-wrap">
               <input
@@ -491,7 +491,7 @@
           </div>
 
           <div class="mesh-actions-foot">
-            <span id="update-feedback-msg" class="foot-tip">优选域名先于默认源。使用官方网关时，自动选择实测最快的可用 IP。</span>
+            <span id="update-feedback-msg" class="foot-tip">配置镜像域名后，发现新版本时会用更新包的前 64 KiB 测速，自动选择可用 IP。</span>
             <div class="hero-foot-btns">
               <button type="button" id="save-update-settings-btn" class="btn-outline">保存热更新配置</button>
             </div>

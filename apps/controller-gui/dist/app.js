@@ -1718,10 +1718,23 @@
     el("stage-container").focus();
   });
 
+  // Serialize native transitions so a fast disconnect can't race the initial fit.
+  let windowTransition = Promise.resolve();
+  function switchSessionWindow(inSession) {
+    const autoFit = inSession && state.autoFitWindow && !state.isFullscreen;
+    windowTransition = windowTransition.then(async () => {
+      await invoke("set_remote_session_mode", { inSession, autoFit });
+      if (autoFit && state.connected && !state.isFullscreen) {
+        await fitControllerWindowToRemote(1.0, true);
+      }
+    }).catch((err) => console.warn("set_remote_session_mode:", err));
+    return windowTransition;
+  }
+
   function enterImmersiveSessionView(deviceName, rttMs) {
     document.body.classList.add("in-session");
     el("session-view").classList.remove("hidden");
-    invoke("set_remote_session_menu_mode", { inSession: true }).catch(() => {});
+    switchSessionWindow(true);
     el("hud-mini-title").textContent = deviceName || "远程桌面";
     el("hud-mini-rtt").textContent = `${rttMs} ms`;
     closeAllHudPopovers();
@@ -1735,17 +1748,13 @@
   async function exitImmersiveSessionView() {
     clearHudCollapseTimer();
     closeAllHudPopovers();
-    await invoke("set_remote_session_menu_mode", { inSession: false }).catch(() => {});
     if (document.fullscreenElement) {
       await document.exitFullscreen().catch(() => {});
     }
-    if (state.isFullscreen) {
-      await invoke("set_fullscreen_mode", { fullscreen: false }).catch(() => {});
-    }
+    await switchSessionWindow(false);
     await updateFullscreenUi(false);
     el("session-view").classList.add("hidden");
     document.body.classList.remove("in-session");
-    await invoke("ensure_launcher_window_size").catch(() => {});
     refreshHostedAgentInfo();
   }
 
@@ -2302,9 +2311,6 @@
     } else {
       pushAuditLine(`已连接远程桌面 ${hostTitle}：${info.path_label} (${info.remote_addr})`);
       enterImmersiveSessionView(hostTitle, info.rtt_ms);
-      if (state.autoFitWindow && !state.isFullscreen) {
-        fitControllerWindowToRemote(1.0, true);
-      }
     }
     drainMediaFrames();
   }
@@ -4879,7 +4885,7 @@
 
   async function runUpdateCheck(manual = true) {
     if (updateInstalling) return;
-    const checkingMessage = "正在核验版本清单签名并检测下载网关线路…";
+    const checkingMessage = "正在检查更新并核验版本清单签名…";
     if (updateChecking) {
       if (manual && !updateCheckManual) {
         updateCheckManual = true;
@@ -5104,11 +5110,9 @@
       }
       renderUpdateSettingsUi(updated);
       const preferred = updated.effective_primary_url;
-      const srcNote = preferred === "https://dl.alienware.eu.org"
-        ? "优先使用 dl.alienware.eu.org，失败时直连 GitHub Releases"
-        : updated.custom_mirror_base_url || hostFromBaseUrl(preferred) !== "github.com"
-          ? `优选源 ${preferred} → GitHub Releases → dl.alienware.eu.org`
-          : "默认直连 GitHub Releases，失败时使用 dl.alienware.eu.org";
+      const srcNote = updated.custom_mirror_base_url || hostFromBaseUrl(preferred) !== "github.com"
+        ? `优先使用 ${preferred}，失败时直连 GitHub Releases`
+        : "仅使用 GitHub Releases";
       setUpdateFeedback(`✓ 热更新配置已保存：${srcNote}`, "ok");
       if (!silentToggle) {
         showNoticeToast("✓ 热更新源配置已保存");

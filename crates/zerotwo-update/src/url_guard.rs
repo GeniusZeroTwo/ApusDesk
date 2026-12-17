@@ -104,7 +104,7 @@ fn validate_authority_host(authority: &str, allow_loopback_for_test: bool) -> Re
             && !lower.ends_with(".internal"),
         "禁止使用本地或内网域名作为热更新源 ({lower})"
     );
-    ensure!(lower.contains('.'), "请填写完整的公网域名（如 dl.alienware.eu.org）");
+    ensure!(lower.contains('.'), "请填写完整的公网域名（如 cdn.example.com）");
     for label in lower.split('.') {
         ensure!(
             (1..=63).contains(&label.len())

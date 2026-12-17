@@ -641,8 +641,7 @@ struct ControllerAppState {
     shutting_down: AtomicBool,
     window_restore_complete: AtomicBool,
     theme: Mutex<Option<Theme>>,
-    saved_window_size: Mutex<Option<(u32, u32)>>,
-    saved_window_maximized: AtomicBool,
+    window_profiles: Mutex<WindowProfiles>,
     window_resize_save_seq: Arc<AtomicU64>,
     clipboard_sync_enabled: AtomicBool,
     allow_remote_clipboard_pull: AtomicBool,
@@ -1120,6 +1119,53 @@ struct PersistedAppSettings {
     window_height: Option<u32>,
     #[serde(default)]
     window_maximized: bool,
+    #[serde(default)]
+    remote_window: WindowLayout,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowLayout {
+    size: Option<(u32, u32)>,
+    maximized: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WindowProfiles {
+    launcher: WindowLayout,
+    remote: WindowLayout,
+    in_session: bool,
+}
+
+impl WindowProfiles {
+    fn record(&mut self, width: u32, height: u32, maximized: bool) -> bool {
+        let layout = if self.in_session {
+            &mut self.remote
+        } else {
+            &mut self.launcher
+        };
+        let previous = *layout;
+        layout.maximized = maximized;
+        if !maximized && let Some(size) = sanitize_saved_window_size(Some(width), Some(height)) {
+            layout.size = Some(size);
+        }
+        *layout != previous
+    }
+
+    fn switch(&mut self, in_session: bool) -> Option<WindowLayout> {
+        if self.in_session == in_session {
+            return None;
+        }
+        self.in_session = in_session;
+        if in_session {
+            // The first session starts at the current window size.
+            if self.remote == WindowLayout::default() {
+                self.remote = self.launcher;
+            }
+            Some(self.remote)
+        } else {
+            Some(self.launcher)
+        }
+    }
 }
 
 const MIN_SAVED_WINDOW_W: u32 = 520;
@@ -1173,6 +1219,7 @@ impl Default for PersistedAppSettings {
             window_width: None,
             window_height: None,
             window_maximized: false,
+            remote_window: WindowLayout::default(),
         }
     }
 }
@@ -1285,11 +1332,14 @@ impl ControllerAppState {
             shutting_down: AtomicBool::new(false),
             window_restore_complete: AtomicBool::new(false),
             theme: Mutex::new(saved.theme),
-            saved_window_size: Mutex::new(sanitize_saved_window_size(
-                saved.window_width,
-                saved.window_height,
-            )),
-            saved_window_maximized: AtomicBool::new(saved.window_maximized),
+            window_profiles: Mutex::new(WindowProfiles {
+                launcher: WindowLayout {
+                    size: sanitize_saved_window_size(saved.window_width, saved.window_height),
+                    maximized: saved.window_maximized,
+                },
+                remote: saved.remote_window,
+                in_session: false,
+            }),
             window_resize_save_seq: Arc::new(AtomicU64::new(0)),
             clipboard_sync_enabled: AtomicBool::new(saved.clipboard_sync_enabled),
             allow_remote_clipboard_pull: AtomicBool::new(saved.allow_remote_clipboard_pull),
@@ -1301,7 +1351,7 @@ impl ControllerAppState {
     }
 
     fn persist_app_settings(&self) {
-        let win_size = *self.saved_window_size.lock();
+        let profiles = *self.window_profiles.lock();
         let snapshot = PersistedAppSettings {
             theme: *self.theme.lock(),
             hosted_agent_enabled: self.hosted_agent_desired_enabled.load(Ordering::Acquire),
@@ -1310,9 +1360,10 @@ impl ControllerAppState {
             clipboard_sync_enabled: self.clipboard_sync_enabled.load(Ordering::Acquire),
             allow_remote_clipboard_pull: self.allow_remote_clipboard_pull.load(Ordering::Acquire),
             mcp_guard_mode: *self.mcp_guard_mode.lock(),
-            window_width: win_size.map(|(w, _)| w),
-            window_height: win_size.map(|(_, h)| h),
-            window_maximized: self.saved_window_maximized.load(Ordering::Acquire),
+            window_width: profiles.launcher.size.map(|(w, _)| w),
+            window_height: profiles.launcher.size.map(|(_, h)| h),
+            window_maximized: profiles.launcher.maximized,
+            remote_window: profiles.remote,
         };
         if let Err(e) = save_app_settings_to(&self.settings_path, &snapshot) {
             tracing::warn!("failed persisting app_settings.json: {e}");
@@ -1328,23 +1379,11 @@ impl ControllerAppState {
         if !self.window_restore_complete.load(Ordering::Acquire) {
             return;
         }
-        let mut changed = false;
-        let prev_max = self
-            .saved_window_maximized
-            .swap(is_maximized, Ordering::AcqRel);
-        if prev_max != is_maximized {
-            changed = true;
-        }
-        if !is_maximized
-            && let Some(clean) = sanitize_saved_window_size(Some(logical_w), Some(logical_h))
+        if !self
+            .window_profiles
+            .lock()
+            .record(logical_w, logical_h, is_maximized)
         {
-            let mut slot = self.saved_window_size.lock();
-            if *slot != Some(clean) {
-                *slot = Some(clean);
-                changed = true;
-            }
-        }
-        if !changed {
             return;
         }
         let ticket = self.window_resize_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2676,9 +2715,6 @@ fn spawn_gui_session_workers(
             if host_closed {
                 if st.teardown_if_active_connection(epoch, poll_conn_id) {
                     hub_ref.set_session(None);
-                    if let Some(win) = app_ref.get_webview_window("main") {
-                        restore_launcher_window(&win);
-                    }
                     let _ = app_ref.emit(
                         "zerotwo://session-closed",
                         SessionClosedPayload {
@@ -3881,17 +3917,6 @@ async fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String>
     Ok(next)
 }
 
-#[tauri::command]
-async fn set_fullscreen_mode(
-    window: tauri::WebviewWindow,
-    fullscreen: bool,
-) -> Result<bool, String> {
-    window
-        .set_fullscreen(fullscreen)
-        .map_err(|e| e.to_string())?;
-    Ok(fullscreen)
-}
-
 const REMOTE_WIN_MIN_INNER_W: f64 = 520.0;
 const REMOTE_WIN_MIN_INNER_H: f64 = 390.0;
 
@@ -3992,39 +4017,11 @@ async fn fit_window_to_remote(
     Ok((target_w as u32, target_h as u32))
 }
 
-fn restore_launcher_window(window: &tauri::WebviewWindow) {
-    if window.is_fullscreen().unwrap_or(false) {
-        let _ = window.set_fullscreen(false);
-    }
+fn apply_window_layout(window: &tauri::WebviewWindow, layout: WindowLayout, start_minimized: bool) {
     if window.is_maximized().unwrap_or(false) {
-        return;
+        let _ = window.unmaximize();
     }
-    let preferred = window
-        .try_state::<Arc<ControllerAppState>>()
-        .and_then(|st| *st.saved_window_size.lock());
-    let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
-    if let Ok(inner) = window.inner_size() {
-        let lw = inner.width as f64 / sf;
-        let lh = inner.height as f64 / sf;
-        if lw < 900.0 || lh < 600.0 {
-            let (def_w, def_h) = preferred
-                .map(|(w, h)| ((w as f64).max(900.0), (h as f64).max(600.0)))
-                .unwrap_or((1160.0, 760.0));
-            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                lw.max(def_w),
-                lh.max(def_h),
-            )));
-            let _ = window.center();
-        }
-    }
-}
-
-fn apply_saved_startup_window_size(
-    window: &tauri::WebviewWindow,
-    state: &ControllerAppState,
-    start_minimized: bool,
-) {
-    if let Some((saved_w, saved_h)) = *state.saved_window_size.lock() {
+    if let Some((saved_w, saved_h)) = layout.size {
         let (avail_w, avail_h) = window
             .current_monitor()
             .ok()
@@ -4044,15 +4041,9 @@ fn apply_saved_startup_window_size(
             target_w, target_h,
         )));
     }
-    if !start_minimized && state.saved_window_maximized.load(Ordering::Acquire) {
+    if !start_minimized && layout.maximized {
         let _ = window.maximize();
     }
-}
-
-#[tauri::command]
-async fn ensure_launcher_window_size(window: tauri::WebviewWindow) -> Result<(), String> {
-    restore_launcher_window(&window);
-    Ok(())
 }
 
 #[tauri::command]
@@ -4115,7 +4106,55 @@ fn quit_application(app: AppHandle, state: State<'_, Arc<ControllerAppState>>) {
 }
 
 #[tauri::command]
-fn set_remote_session_menu_mode(app: AppHandle, in_session: bool) -> Result<(), String> {
+async fn set_remote_session_mode(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<ControllerAppState>>,
+    in_session: bool,
+    auto_fit: bool,
+) -> Result<(), String> {
+    if !in_session && window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+        // macOS leaves native full screen asynchronously.
+        for _ in 0..40 {
+            if !window.is_fullscreen().unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    // Capture the outgoing layout even if it never received a resize event.
+    // Keep the profile tied to the visible view, not the QUIC connection:
+    // reconnects and transport upgrades stay in the remote view.
+    if !window.is_fullscreen().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(false)
+        && let Ok(inner) = window.inner_size()
+    {
+        let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+        let maximized = window.is_maximized().unwrap_or(false);
+        state.window_profiles.lock().record(
+            (inner.width as f64 / sf).round() as u32,
+            (inner.height as f64 / sf).round() as u32,
+            maximized,
+        );
+    }
+    let target = {
+        let mut profiles = state.window_profiles.lock();
+        let outgoing = if profiles.in_session {
+            profiles.remote
+        } else {
+            profiles.launcher
+        };
+        profiles
+            .switch(in_session)
+            .filter(|layout| *layout != outgoing)
+    };
+    if let Some(layout) = target
+        && !(in_session && auto_fit)
+    {
+        apply_window_layout(&window, layout, false);
+    }
+    state.persist_app_settings();
     #[cfg(target_os = "macos")]
     {
         use tauri::menu::Submenu;
@@ -4381,9 +4420,7 @@ fn main() {
             update_stream_quality,
             report_render_stats,
             toggle_fullscreen,
-            set_fullscreen_mode,
             fit_window_to_remote,
-            ensure_launcher_window_size,
             list_connection_history,
             rename_connection_history,
             toggle_pin_connection_history,
@@ -4393,7 +4430,7 @@ fn main() {
             set_close_to_taskbar,
             quit_application,
             prewarm_ticket_signaling,
-            set_remote_session_menu_mode,
+            set_remote_session_mode,
         ])
         .on_webview_event(|webview, event| {
             if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
@@ -4458,7 +4495,8 @@ fn main() {
             let _ = setup_system_tray(app);
             let st = app.state::<Arc<ControllerAppState>>().inner().clone();
             if let Some(win) = app.get_webview_window("main") {
-                apply_saved_startup_window_size(&win, &st, start_minimized);
+                let launcher = st.window_profiles.lock().launcher;
+                apply_window_layout(&win, launcher, start_minimized);
                 if start_minimized {
                     let _ = win.minimize();
                 }
@@ -5340,6 +5378,29 @@ mod tests {
     }
 
     #[test]
+    fn remote_resizes_and_reconnects_preserve_launcher_layout() {
+        let mut profiles = WindowProfiles::default();
+        profiles.record(840, 520, false);
+        let launcher = profiles.launcher;
+        assert_eq!(profiles.switch(true), Some(launcher));
+        profiles.record(1440, 810, false);
+        profiles.record(1920, 1080, true);
+        assert_eq!(profiles.switch(true), None);
+        assert_eq!(profiles.switch(false), Some(launcher));
+        assert_eq!(profiles.launcher.size, Some((840, 520)));
+        assert!(!profiles.launcher.maximized);
+
+        profiles.record(1100, 700, false);
+        let remote = profiles.switch(true).unwrap();
+        assert_eq!(remote.size, Some((1440, 810)));
+        assert!(remote.maximized);
+        profiles.record(960, 540, false);
+        assert_eq!(profiles.switch(false).unwrap().size, Some((1100, 700)));
+        assert_eq!(profiles.switch(false), None);
+        assert_eq!(profiles.switch(true).unwrap().size, Some((960, 540)));
+    }
+
+    #[test]
     fn persisted_app_settings_saves_restores_and_clamps_window_size() {
         let dir = std::env::temp_dir().join(format!("apusdesk-win-size-{}", std::process::id()));
         let path = dir.join("app_settings.json");
@@ -5356,6 +5417,10 @@ mod tests {
             window_width: Some(1520),
             window_height: Some(940),
             window_maximized: true,
+            remote_window: WindowLayout {
+                size: Some((960, 540)),
+                maximized: false,
+            },
         };
         save_app_settings_to(&path, &initial).expect("save app settings");
         let loaded = load_app_settings_from(&path);
@@ -5363,6 +5428,7 @@ mod tests {
 
         let legacy: PersistedAppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.theme, Some(Theme::Light));
+        assert_eq!(legacy.remote_window, WindowLayout::default());
         let system: PersistedAppSettings = serde_json::from_str(r#"{"theme":null}"#).unwrap();
         assert_eq!(system.theme, None);
 

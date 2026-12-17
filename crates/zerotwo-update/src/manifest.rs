@@ -17,7 +17,7 @@ use crate::url_guard::validate_download_url;
 
 pub const CURRENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
-/// Official GitHub Releases download gateway.
+/// Publication default for the release signer, not a client download preference.
 pub const DEFAULT_UPDATE_BASE_URL: &str = "https://dl.alienware.eu.org";
 
 /// Compatibility alias for `DEFAULT_UPDATE_BASE_URL`.

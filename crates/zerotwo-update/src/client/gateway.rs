@@ -1,5 +1,5 @@
-//! Route selection for the official download gateway. Never replace the URL
-//! host: TLS, SNI and HTTP routing all use the original gateway domain.
+//! Route selection for an explicitly configured HTTPS mirror. TLS, SNI and
+//! HTTP routing always use the hostname entered by the user.
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,8 @@ use reqwest::{Client, StatusCode, header};
 use tokio::time::timeout;
 
 use super::{UpdateClientConfig, http_builder};
-use crate::{DEFAULT_UPDATE_BASE_URL, is_forbidden_ip};
+use crate::{is_forbidden_ip, normalize_https_base_url};
 
-const HOST: &str = "dl.alienware.eu.org";
 const MAX_EDGES: usize = 4;
 const SAMPLE_BYTES: u64 = 64 * 1024;
 const PROBE_LIMIT: Duration = Duration::from_secs(4);
@@ -24,6 +23,7 @@ pub(super) struct Edge {
 #[derive(Clone, Debug)]
 pub(crate) struct Selection {
     pub(super) edge: Edge,
+    pub(super) url: String,
     measured: Instant,
     elapsed: Duration,
 }
@@ -42,17 +42,41 @@ impl Selection {
     }
 }
 
-pub(super) fn is_package(url: &str) -> bool {
-    url.strip_prefix(DEFAULT_UPDATE_BASE_URL)
-        .is_some_and(|path| path.starts_with("/releases/"))
+pub(super) struct Mirror {
+    base: String,
+    host: String,
+    port: u16,
+}
+
+impl Mirror {
+    pub(super) fn configured(cfg: &UpdateClientConfig) -> Option<Self> {
+        if cfg.allow_loopback_http_for_test {
+            return None;
+        }
+        let base = normalize_https_base_url(cfg.custom_mirror_base_url.as_deref()?).ok()?;
+        let url = reqwest::Url::parse(&base).ok()?;
+        Some(Self {
+            host: url.domain()?.to_owned(),
+            port: url.port_or_known_default()?,
+            base,
+        })
+    }
+
+    pub(super) fn manifest_url(&self) -> String {
+        format!("{}/latest.json", self.base)
+    }
+
+    pub(super) fn package_url(&self, version: &str, artifact: &str) -> String {
+        format!("{}/releases/v{version}/{artifact}", self.base)
+    }
 }
 
 // A system resolver may provide just one address or a local proxy placeholder.
-// Ask Cloudflare only for this one public hostname if we have too few answers.
-async fn dns_answers(http: &Client, kind: &str) -> Option<Vec<IpAddr>> {
+// Send only the configured hostname, never the mirror path, to the DNS resolver.
+async fn dns_answers(http: &Client, host: &str, kind: &str) -> Option<Vec<IpAddr>> {
     let mut response = http
         .get(format!(
-            "https://cloudflare-dns.com/dns-query?name={HOST}&type={kind}"
+            "https://cloudflare-dns.com/dns-query?name={host}&type={kind}"
         ))
         .header(header::ACCEPT, "application/dns-json")
         .send()
@@ -73,7 +97,7 @@ async fn dns_answers(http: &Client, kind: &str) -> Option<Vec<IpAddr>> {
             .as_array()?
             .iter()
             .filter_map(|record| {
-                if record["name"].as_str()?.trim_end_matches('.') != HOST
+                if record["name"].as_str()?.trim_end_matches('.') != host
                     || !matches!(record["type"].as_u64(), Some(1 | 28))
                 {
                     return None;
@@ -95,18 +119,23 @@ fn add_ips(ips: &mut Vec<IpAddr>, answers: impl IntoIterator<Item = IpAddr>) {
     }
 }
 
-async fn candidates(http: &Client) -> Vec<IpAddr> {
+async fn candidates(http: &Client, mirror: &Mirror) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     if let Ok(Ok(addrs)) = timeout(
         Duration::from_millis(800),
-        tokio::net::lookup_host((HOST, 443)),
+        tokio::net::lookup_host((mirror.host.as_str(), mirror.port)),
     )
     .await
     {
         add_ips(&mut ips, addrs.map(|addr| addr.ip()));
     }
     if ips.len() < 2 {
-        let lookup = |kind| timeout(Duration::from_millis(1200), dns_answers(http, kind));
+        let lookup = |kind| {
+            timeout(
+                Duration::from_millis(1200),
+                dns_answers(http, &mirror.host, kind),
+            )
+        };
         let (v4, v6) = tokio::join!(lookup("A"), lookup("AAAA"));
         for answers in [v4, v6].into_iter().flatten().flatten() {
             add_ips(&mut ips, answers);
@@ -115,15 +144,15 @@ async fn candidates(http: &Client) -> Vec<IpAddr> {
     ips
 }
 
-async fn connect(cfg: &UpdateClientConfig, ip: IpAddr) -> Option<Edge> {
+async fn connect(cfg: &UpdateClientConfig, mirror: &Mirror, ip: IpAddr) -> Option<Edge> {
     let http = http_builder(cfg)
         .ok()?
-        .resolve(HOST, SocketAddr::new(ip, 443))
+        .resolve(&mirror.host, SocketAddr::new(ip, mirror.port))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
     let response = http
-        .head(format!("{DEFAULT_UPDATE_BASE_URL}/latest.json"))
+        .head(mirror.manifest_url())
         .timeout(Duration::from_secs(3))
         .send()
         .await
@@ -134,14 +163,15 @@ async fn connect(cfg: &UpdateClientConfig, ip: IpAddr) -> Option<Edge> {
         .then_some(Edge { ip, http })
 }
 
-pub(super) async fn discover(cfg: &UpdateClientConfig, http: &Client) -> Vec<Edge> {
-    if cfg.primary_base_url != DEFAULT_UPDATE_BASE_URL || cfg.allow_loopback_http_for_test {
-        return Vec::new();
-    }
-    let mut probes: FuturesUnordered<_> = candidates(http)
+pub(super) async fn discover(
+    cfg: &UpdateClientConfig,
+    http: &Client,
+    mirror: &Mirror,
+) -> Vec<Edge> {
+    let mut probes: FuturesUnordered<_> = candidates(http, mirror)
         .await
         .into_iter()
-        .map(|ip| connect(cfg, ip))
+        .map(|ip| connect(cfg, mirror, ip))
         .collect();
     let mut edges = Vec::new();
     while let Some(edge) = probes.next().await {
@@ -199,6 +229,7 @@ async fn sample(edge: Edge, url: &str, size: u64) -> Option<Selection> {
     }
     (read == SAMPLE_BYTES).then(|| Selection {
         edge,
+        url: url.to_owned(),
         elapsed: start.elapsed(),
         measured: Instant::now(),
     })
@@ -228,7 +259,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn candidates_exclude_private_and_duplicate_addresses_and_other_origins() {
+    fn candidates_exclude_private_and_duplicate_addresses() {
         let mut ips = vec![];
         add_ips(
             &mut ips,
@@ -245,15 +276,33 @@ mod tests {
             .map(|ip| ip.parse().unwrap()),
         );
         assert_eq!(ips.len(), 2);
-        assert!(is_package(
-            "https://dl.alienware.eu.org/releases/v0.8.4/ApusDesk.exe"
-        ));
-        assert!(!is_package(
-            "https://dl.alienware.eu.org.example.org/releases/v0.8.4/ApusDesk.exe"
-        ));
-        assert!(!is_package(
-            "https://github.com/GeniusZeroTwo/ApusDesk/releases/download/v0.8.4/ApusDesk.exe"
-        ));
+    }
+
+    #[test]
+    fn route_selection_requires_an_explicit_domain_and_preserves_port_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = UpdateClientConfig::production("0.8.2", dir.path().into()).unwrap();
+        for value in [
+            None,
+            Some(""),
+            Some("https://1.1.1.1"),
+            Some("http://mirror.example.org"),
+        ] {
+            cfg.custom_mirror_base_url = value.map(str::to_owned);
+            assert!(Mirror::configured(&cfg).is_none());
+        }
+        cfg.custom_mirror_base_url = Some("https://Mirror.Example.org:8443/app/".into());
+        let mirror = Mirror::configured(&cfg).unwrap();
+        assert_eq!(mirror.host, "mirror.example.org");
+        assert_eq!(mirror.port, 8443);
+        assert_eq!(
+            mirror.manifest_url(),
+            "https://mirror.example.org:8443/app/latest.json"
+        );
+        assert_eq!(
+            mirror.package_url("0.8.5", "pkg.zip"),
+            "https://mirror.example.org:8443/app/releases/v0.8.5/pkg.zip"
+        );
     }
 
     #[tokio::test]
@@ -343,7 +392,7 @@ mod tests {
     async fn live_gateway_selects_and_verifies_a_signed_download() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = UpdateClientConfig::production("0.8.2", dir.path().into()).unwrap();
-        cfg.custom_mirror_base_url = Some(DEFAULT_UPDATE_BASE_URL.into());
+        cfg.custom_mirror_base_url = Some(crate::DEFAULT_UPDATE_BASE_URL.into());
         cfg.platform_key = "windows-x64".into();
         let checker = super::super::HotUpdateClient::new(cfg.clone()).unwrap();
         let (report, pending) = checker.check_for_updates().await.unwrap();
@@ -361,7 +410,7 @@ mod tests {
             .await
             .unwrap();
         assert!(used);
-        assert_eq!(host, HOST);
+        assert_eq!(host, crate::url_host_label(crate::DEFAULT_UPDATE_BASE_URL));
         assert_eq!(file.metadata().unwrap().len(), pending.asset.size);
         eprintln!("verified {} bytes via {}", pending.asset.size, host);
     }

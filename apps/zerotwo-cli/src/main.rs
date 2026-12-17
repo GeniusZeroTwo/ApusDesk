@@ -37,7 +37,7 @@ enum CliKillSwitchAction {
 
 #[derive(Debug, Subcommand)]
 enum UpdateCommands {
-    /// Check GitHub Releases for signed updates, falling back to dl.alienware.eu.org.
+    /// Check GitHub Releases for signed updates, optionally trying an HTTPS mirror first.
     Check {
         #[arg(long)]
         mirror: Option<String>,

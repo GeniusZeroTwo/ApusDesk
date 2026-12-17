@@ -1,5 +1,5 @@
-//! Multi-source HTTPS hot-update client (optional preferred mirror -> GitHub Releases ->
-//! `dl.alienware.eu.org` gateway) with streaming SHA-256 + NIST FIPS 204
+//! HTTPS hot-update client (optional preferred mirror -> GitHub Releases)
+//! with streaming SHA-256 + NIST FIPS 204
 //! ML-DSA-65 verification and anti-rollback state persistence.
 
 mod gateway;
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::crypto::{embedded_pq_pubkey_b64, hex_encode_lower, parse_pq_public_key, pq_pubkey_fingerprint_hex};
 use crate::manifest::{
-    DEFAULT_GITHUB_REPO, DEFAULT_UPDATE_BASE_URL, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
+    DEFAULT_GITHUB_REPO, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
     PlatformUpdateAsset, UpdateManifest, VersionDisposition, current_platform_key,
     ensure_strict_upgrade_allowed, evaluate_version_upgrade, parse_normalized_semver,
 };
@@ -239,7 +239,7 @@ pub struct UpdateClientConfig {
     pub current_version: String,
     pub platform_key: String,
     pub trusted_pubkey_b64: String,
-    /// Official gateway for `/latest.json`, used if direct GitHub access fails.
+    /// Optional standalone manifest server. Empty for GitHub releases.
     pub primary_base_url: String,
     pub custom_mirror_base_url: Option<String>,
     pub github_repo: Option<String>,
@@ -251,7 +251,7 @@ pub struct UpdateClientConfig {
 
 impl UpdateClientConfig {
     /// Build production configuration using `env!("CARGO_PKG_VERSION")` (passed by caller),
-    /// compiled-in ML-DSA-65 public key, GitHub Releases, and the official gateway.
+    /// compiled-in ML-DSA-65 public key, GitHub Releases and any explicit mirror.
     pub fn production(current_version: impl Into<String>, config_dir: PathBuf) -> Result<Self> {
         let settings = load_update_settings_in(&config_dir);
         let pubkey = embedded_pq_pubkey_b64()
@@ -270,7 +270,7 @@ impl UpdateClientConfig {
             current_version: current_version.into(),
             platform_key,
             trusted_pubkey_b64: pubkey,
-            primary_base_url: DEFAULT_UPDATE_BASE_URL.to_string(),
+            primary_base_url: String::new(),
             custom_mirror_base_url,
             github_repo: Some(DEFAULT_GITHUB_REPO.to_string()),
             config_dir,
@@ -645,7 +645,7 @@ impl HotUpdateClient {
     /// Ordered candidate URLs for `latest.json`:
     /// 1. User-configured preferred CNAME / mirror (`{custom}/latest.json`)
     /// 2. GitHub Releases latest signed manifest
-    /// 3. Official gateway's last verified snapshot
+    /// 3. Standalone manifest server, if explicitly configured
     pub fn candidate_manifest_urls(&self) -> Result<Vec<String>> {
         let mut urls = Vec::with_capacity(3);
         let allow_test = self.cfg.allow_loopback_http_for_test;
@@ -686,7 +686,8 @@ impl HotUpdateClient {
     /// Ordered candidate download URLs for `asset`:
     /// 1. User-configured preferred CNAME / mirror (`{custom}/releases/v{version}/{artifact}`)
     /// 2. Direct GitHub release asset for the verified version
-    /// 3. Remaining signed URLs, including the download gateway
+    ///
+    /// Standalone deployments without GitHub use the signed URL list instead.
     pub fn candidate_asset_urls(
         &self,
         manifest: &UpdateManifest,
@@ -719,23 +720,12 @@ impl HotUpdateClient {
                 asset.artifact
             );
             push_unique_url(&mut urls, validate_download_url(&direct, allow_test)?);
-        }
-
-        // Older manifests list the gateway first. Build a separate ordered
-        // list so the signed transcript remains byte-for-byte unchanged.
-        for u in &asset.urls {
-            push_unique_url(&mut urls, validate_download_url(u, allow_test)?);
-        }
-        // Before the gateway, releases larger than the Pages static limit
-        // could contain only a GitHub URL. They are now streamable too.
-        if self.cfg.github_repo.as_deref() == Some(DEFAULT_GITHUB_REPO)
-            && self.cfg.primary_base_url == DEFAULT_UPDATE_BASE_URL
-        {
-            let gateway = format!(
-                "{DEFAULT_UPDATE_BASE_URL}/releases/v{}/{}",
-                manifest.version, asset.artifact
-            );
-            push_unique_url(&mut urls, validate_download_url(&gateway, allow_test)?);
+        } else {
+            // Signed URLs are part of the verification transcript. Do not
+            // silently opt GitHub clients into mirrors listed by old releases.
+            for u in &asset.urls {
+                push_unique_url(&mut urls, validate_download_url(u, allow_test)?);
+            }
         }
 
         ensure!(!urls.is_empty(), "没有可用的更新包下载链接");
@@ -748,10 +738,11 @@ impl HotUpdateClient {
             .connect_timeout
             .saturating_add(self.cfg.read_timeout)
             .max(Duration::from_secs(1));
-        if self.cfg.primary_base_url == DEFAULT_UPDATE_BASE_URL
-            && url.starts_with("https://github.com/")
+        if self.cfg.custom_mirror_base_url.is_some()
+            && self.cfg.github_repo.is_some()
+            && !url.starts_with("https://github.com/")
         {
-            // A stalled GitHub redirect must not hold up the ready gateway.
+            // A stalled mirror must not hold up the GitHub fallback.
             timeout.min(Duration::from_secs(6))
         } else {
             timeout
@@ -993,10 +984,6 @@ impl HotUpdateClient {
                     format!("{e:#}"),
                 ))
             })?;
-        let has_distinct_custom_and_primary = match (&custom_manifest_url, &primary_manifest_url) {
-            (Some(c), Some(p)) => c != p,
-            _ => false,
-        };
         let has_official_candidates = primary_manifest_url.is_some()
             || self
                 .cfg
@@ -1027,21 +1014,17 @@ impl HotUpdateClient {
             String,
         )> = None;
 
-        // Overlap gateway DNS/TLS with the normal manifest request. If no
-        // update is available, an unfinished discovery is simply dropped.
-        let mut discovery = std::pin::pin!(gateway::discover(&self.cfg, &self.http));
-        let mut edges = None;
-        let gateway_manifest = format!("{DEFAULT_UPDATE_BASE_URL}/latest.json");
+        let mirror = gateway::Mirror::configured(&self.cfg);
+        let mut edges = Vec::new();
         for url in &manifest_urls {
             let host = url_host_label(url);
             let is_custom_only = has_official_candidates
                 && custom_manifest_url.as_deref() == Some(url.as_str())
                 && primary_manifest_url.as_deref() != Some(url.as_str());
-            let result = if url == &gateway_manifest {
-                if edges.is_none() {
-                    edges = Some(discovery.as_mut().await);
-                }
-                if let Some(edge) = edges.as_ref().and_then(|list| list.first()) {
+            let result = if let Some(mirror) = mirror.as_ref().filter(|m| m.manifest_url() == *url)
+            {
+                edges = gateway::discover(&self.cfg, &self.http, mirror).await;
+                if let Some(edge) = edges.first() {
                     let pinned = self.probe_manifest_bytes(&edge.http, url, is_custom_only);
                     match tokio::time::timeout(Duration::from_secs(4), pinned).await {
                         Err(_)
@@ -1059,15 +1042,8 @@ impl HotUpdateClient {
                         .await
                 }
             } else {
-                let mut request =
-                    std::pin::pin!(self.probe_manifest_bytes(&self.http, url, is_custom_only));
-                tokio::select! {
-                    response = &mut request => response,
-                    ready = &mut discovery, if edges.is_none() => {
-                        edges = Some(ready);
-                        request.await
-                    }
-                }
+                self.probe_manifest_bytes(&self.http, url, is_custom_only)
+                    .await
             };
             match result {
                 Ok(raw_bytes) => match serde_json::from_slice::<UpdateManifest>(&raw_bytes) {
@@ -1092,10 +1068,7 @@ impl HotUpdateClient {
                                             Some((manifest, remote_ver, disp, url.clone()));
                                     }
                                 }
-                                Ok(disp @ VersionDisposition::UpToDate(_))
-                                    if has_distinct_custom_and_primary
-                                        && custom_manifest_url.as_deref() == Some(url.as_str()) =>
-                                {
+                                Ok(disp @ VersionDisposition::UpToDate(_)) if is_custom_only => {
                                     // A stale third-party mirror must not hide a new official release.
                                     custom_up_to_date_fallback =
                                         Some((manifest, remote_ver, disp, url.clone()));
@@ -1196,18 +1169,11 @@ impl HotUpdateClient {
                         "发现新版本 v{next_ver}（ML-DSA-65 后量子签名已校验 · 数据源 {source_label}）"
                     );
                     let mut gateway = None;
-                    if let Some(url) = self
-                        .candidate_asset_urls(&manifest, &asset)?
-                        .into_iter()
-                        .find(|url| gateway::is_package(url))
-                    {
-                        let ready = match edges {
-                            Some(ready) => ready,
-                            None => discovery.await,
-                        };
-                        gateway = gateway::fastest(ready, &url, asset.size).await;
+                    if let Some(mirror) = &mirror {
+                        let url = mirror.package_url(&manifest.version, &asset.artifact);
+                        gateway = gateway::fastest(edges, &url, asset.size).await;
                         if let Some(route) = &gateway {
-                            message.push_str(&format!(" · 网关优选 {}", route.label()));
+                            message.push_str(&format!(" · 镜像优选 {}", route.label()));
                         }
                     }
                     let pending = VerifiedPendingUpdate {
@@ -1315,20 +1281,27 @@ impl HotUpdateClient {
         let mut saw_http_status_failure = false;
         let mut last_local_io_failure: Option<String> = None;
 
-        let mut gateway = pending.gateway.clone();
+        let mirror = gateway::Mirror::configured(&self.cfg);
+        let mut gateway = pending.gateway.clone().filter(|route| {
+            mirror.as_ref().is_some_and(|m| {
+                route.url == m.package_url(&pending.manifest.version, &pending.asset.artifact)
+            })
+        });
         while let Some(url) = urls.pop_front() {
             let host = url_host_label(&url);
-            let mut selected = gateway.take_if(|_| gateway::is_package(&url));
-            if selected.as_ref().is_some_and(|route| !route.fresh()) {
+            let mut selected = gateway.take_if(|route| route.url == url);
+            if let Some(mirror) = &mirror
+                && selected.as_ref().is_some_and(|route| !route.fresh())
+            {
                 on_progress(UpdateProgressEvent {
                     phase: "checking".into(),
                     source_label: host.clone(),
                     downloaded_bytes: 0,
                     total_bytes: expected_size,
                     percent: 0.0,
-                    message: "正在重新测试下载网关线路…".into(),
+                    message: "正在重新测试镜像下载线路…".into(),
                 });
-                let edges = gateway::discover(&self.cfg, &self.http).await;
+                let edges = gateway::discover(&self.cfg, &self.http, mirror).await;
                 selected = gateway::fastest(edges, &url, expected_size).await;
             }
             // A measured IP is a preference, never the only route. Retry
@@ -1506,9 +1479,10 @@ impl HotUpdateClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DEFAULT_UPDATE_BASE_URL;
 
     #[test]
-    fn github_first_respects_preferred_mirrors_and_legacy_signed_urls() {
+    fn only_explicit_mirrors_are_used_even_with_legacy_signed_urls() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = UpdateClientConfig::production("0.8.2", dir.path().into()).unwrap();
         cfg.custom_mirror_base_url = None;
@@ -1539,22 +1513,16 @@ mod tests {
         .unwrap();
         let asset = &manifest.platforms["windows-x64"];
         for (preferred, manifests, assets) in [
-            (
-                None,
-                vec![direct_manifest.clone(), gateway_manifest.clone()],
-                vec![direct.clone(), gateway.clone()],
-            ),
+            (None, vec![direct_manifest.clone()], vec![direct.clone()]),
             (
                 Some("https://mirror.example.org/app/"),
                 vec![
                     "https://mirror.example.org/app/latest.json".into(),
                     direct_manifest.clone(),
-                    gateway_manifest.clone(),
                 ],
                 vec![
                     format!("https://mirror.example.org/app/releases/v0.8.3/{name}"),
                     direct.clone(),
-                    gateway.clone(),
                 ],
             ),
             (
@@ -1573,7 +1541,7 @@ mod tests {
         github_only.urls.remove(0);
         assert_eq!(
             client.candidate_asset_urls(&manifest, &github_only).unwrap(),
-            [direct, gateway]
+            [direct]
         );
     }
 
